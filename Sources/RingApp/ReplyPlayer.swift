@@ -36,6 +36,13 @@ final class ReplyPlayer: NSObject {
     func play(_ response: BridgeResponse, onFinished: @escaping () -> Void) -> PlaybackKind {
         stop()
         self.onFinished = onFinished
+        // Play back under the .playback category: with .playAndRecord (used
+        // for recording) iOS caps the output volume well below the normal
+        // media level, which made replies sound far too quiet. The mic
+        // input re-selects .playAndRecord when the next recording starts.
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playback, mode: .spokenAudio, options: [])
+        try? session.setActive(true, options: [])
         if let audioBase64 = response.audioBase64,
            let data = Data(base64Encoded: audioBase64),
            playPCM(data) {
@@ -78,7 +85,7 @@ final class ReplyPlayer: NSObject {
         buffer.frameLength = 24_000 // 1 second of zeros (silence)
 
         let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playAndRecord, mode: .spokenAudio, options: [])
+        try? session.setCategory(.playback, mode: .spokenAudio, options: [])
         try? session.setActive(true, options: [])
 
         if !keepAliveAttached {
