@@ -1,0 +1,113 @@
+import AVFoundation
+import Foundation
+
+/// Which voice route actually spoke a reply.
+enum PlaybackKind {
+    /// PCM audio synthesized on K70 (JARVIS voice route).
+    case jarvisPCM
+    /// On-device AVSpeechSynthesizer fallback.
+    case iosTTS
+}
+
+/// Plays Muse's reply back to the user's earphones.
+///
+/// Preferred route: the bridge returns PCM audio synthesized on K70 with
+/// the JARVIS voice (OpenAI TTS via the tts-effect proxy). Fallback: when
+/// there is no usable audio (mock mode, bridge without TTS, decode
+/// failure), speak the reply text with the iOS standard voice instead.
+final class ReplyPlayer: NSObject {
+    private let engine = AVAudioEngine()
+    private let node = AVAudioPlayerNode()
+    private var nodeAttached = false
+    private let synthesizer = AVSpeechSynthesizer()
+    private var onFinished: (() -> Void)?
+
+    override init() {
+        super.init()
+        synthesizer.delegate = self
+    }
+
+    /// Play a reply. Returns the route used; `onFinished` fires once when
+    /// playback ends (or is cancelled), on an arbitrary queue.
+    @discardableResult
+    func play(_ response: BridgeResponse, onFinished: @escaping () -> Void) -> PlaybackKind {
+        stop()
+        self.onFinished = onFinished
+        if let audioBase64 = response.audioBase64,
+           let data = Data(base64Encoded: audioBase64),
+           playPCM(data) {
+            return .jarvisPCM
+        }
+        let utterance = AVSpeechUtterance(string: response.replyText)
+        utterance.voice = AVSpeechSynthesisVoice(language: "ja-JP")
+        synthesizer.speak(utterance)
+        return .iosTTS
+    }
+
+    func stop() {
+        onFinished = nil
+        if synthesizer.isSpeaking {
+            synthesizer.stopSpeaking(at: .immediate)
+        }
+        if engine.isRunning {
+            node.stop()
+            engine.stop()
+        }
+    }
+
+    // MARK: - PCM playback (24 kHz / 16-bit / mono, as produced by the bridge)
+
+    private func playPCM(_ data: Data) -> Bool {
+        let byteCount = data.count - (data.count % 2)
+        guard byteCount >= 2,
+              let format = AVAudioFormat(commonFormat: .pcmFormatInt16,
+                                         sampleRate: 24_000,
+                                         channels: 1,
+                                         interleaved: true),
+              let buffer = AVAudioPCMBuffer(
+                pcmFormat: format,
+                frameCapacity: AVAudioFrameCount(byteCount / 2))
+        else { return false }
+
+        buffer.frameLength = AVAudioFrameCount(byteCount / 2)
+        data.withUnsafeBytes { raw in
+            if let src = raw.baseAddress, let dst = buffer.int16ChannelData?[0] {
+                memcpy(dst, src, byteCount)
+            }
+        }
+
+        if !nodeAttached {
+            engine.attach(node)
+            engine.connect(node, to: engine.mainMixerNode, format: format)
+            nodeAttached = true
+        }
+        do {
+            try engine.start()
+        } catch {
+            return false
+        }
+        node.scheduleBuffer(buffer) { [weak self] in
+            self?.finish()
+        }
+        node.play()
+        return true
+    }
+
+    private func finish() {
+        let callback = onFinished
+        onFinished = nil
+        callback?()
+    }
+}
+
+extension ReplyPlayer: AVSpeechSynthesizerDelegate {
+    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer,
+                           didFinish utterance: AVSpeechUtterance) {
+        finish()
+    }
+
+    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer,
+                           didCancel utterance: AVSpeechUtterance) {
+        finish()
+    }
+}
