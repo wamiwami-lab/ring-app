@@ -51,7 +51,7 @@ final class BridgeClient {
             request.httpMethod = "POST"
             // The bridge turn includes Muse thinking time plus TTS
             // synthesis on K70; allow generous but bounded time.
-            request.timeoutInterval = 60
+            request.timeoutInterval = 360
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.httpBody = try JSONSerialization.data(withJSONObject: ["text": text])
 
