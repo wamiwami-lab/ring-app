@@ -15,10 +15,16 @@ enum PlaybackKind {
 /// the JARVIS voice (OpenAI TTS via the tts-effect proxy). Fallback: when
 /// there is no usable audio (mock mode, bridge without TTS, decode
 /// failure), speak the reply text with the iOS standard voice instead.
+///
+/// Playback uses a FRESH AVAudioEngine for every reply. Reusing one
+/// engine across record/play cycles left it in states where the second
+/// reply silently never played; a fresh engine per play removes that
+/// whole class of failure. The background keep-alive runs on its own
+/// separate engine so the two never interfere.
 final class ReplyPlayer: NSObject {
-    private let engine = AVAudioEngine()
-    private let node = AVAudioPlayerNode()
-    private var nodeAttached = false
+    private var playbackEngine: AVAudioEngine?
+    private var playbackNode: AVAudioPlayerNode?
+    private let keepAliveEngine = AVAudioEngine()
     private let keepAliveNode = AVAudioPlayerNode()
     private var keepAliveAttached = false
     private var keepAliveRunning = false
@@ -36,13 +42,7 @@ final class ReplyPlayer: NSObject {
     func play(_ response: BridgeResponse, onFinished: @escaping () -> Void) -> PlaybackKind {
         stop()
         self.onFinished = onFinished
-        // Play back under the .playback category: with .playAndRecord (used
-        // for recording) iOS caps the output volume well below the normal
-        // media level, which made replies sound far too quiet. The mic
-        // input re-selects .playAndRecord when the next recording starts.
-        let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playback, mode: .spokenAudio, options: [])
-        try? session.setActive(true, options: [])
+        activatePlaybackSession()
         if let audioBase64 = response.audioBase64,
            let data = Data(base64Encoded: audioBase64),
            playPCM(data) {
@@ -60,53 +60,17 @@ final class ReplyPlayer: NSObject {
             synthesizer.stopSpeaking(at: .immediate)
         }
         stopKeepAlive()
-        if engine.isRunning {
-            node.stop()
-            engine.stop()
-        }
+        teardownPlaybackEngine()
     }
 
-    // MARK: - Background keep-alive
-
-    /// While a bridge turn is pending, loop a silent buffer so iOS keeps
-    /// the app (and its polling) alive in the background and the reply can
-    /// start playing the moment it arrives, even if the user has switched
-    /// to another app. Requires the `audio` background mode (project.yml)
-    /// and an active playAndRecord/playback audio session.
-    func startKeepAlive() {
-        guard !keepAliveRunning,
-              let format = AVAudioFormat(commonFormat: .pcmFormatInt16,
-                                         sampleRate: 24_000,
-                                         channels: 1,
-                                         interleaved: true),
-              let buffer = AVAudioPCMBuffer(pcmFormat: format,
-                                            frameCapacity: 24_000)
-        else { return }
-        buffer.frameLength = 24_000 // 1 second of zeros (silence)
-
+    /// Play back under the .playback category: with .playAndRecord (used
+    /// for recording) iOS caps the output volume well below the normal
+    /// media level, which made replies sound far too quiet. The mic input
+    /// re-selects .playAndRecord when the next recording starts.
+    private func activatePlaybackSession() {
         let session = AVAudioSession.sharedInstance()
         try? session.setCategory(.playback, mode: .spokenAudio, options: [])
         try? session.setActive(true, options: [])
-
-        if !keepAliveAttached {
-            engine.attach(keepAliveNode)
-            engine.connect(keepAliveNode, to: engine.mainMixerNode, format: format)
-            keepAliveAttached = true
-        }
-        do {
-            try engine.start()
-        } catch {
-            return
-        }
-        keepAliveNode.scheduleBuffer(buffer, at: nil, options: .loops, completionHandler: nil)
-        keepAliveNode.play()
-        keepAliveRunning = true
-    }
-
-    func stopKeepAlive() {
-        guard keepAliveRunning else { return }
-        keepAliveNode.stop()
-        keepAliveRunning = false
     }
 
     // MARK: - PCM playback (24 kHz / 16-bit / mono, as produced by the bridge)
@@ -130,16 +94,17 @@ final class ReplyPlayer: NSObject {
             }
         }
 
-        if !nodeAttached {
-            engine.attach(node)
-            engine.connect(node, to: engine.mainMixerNode, format: format)
-            nodeAttached = true
-        }
+        let engine = AVAudioEngine()
+        let node = AVAudioPlayerNode()
+        engine.attach(node)
+        engine.connect(node, to: engine.mainMixerNode, format: format)
         do {
             try engine.start()
         } catch {
             return false
         }
+        playbackEngine = engine
+        playbackNode = node
         node.scheduleBuffer(buffer) { [weak self] in
             self?.finish()
         }
@@ -147,10 +112,60 @@ final class ReplyPlayer: NSObject {
         return true
     }
 
+    private func teardownPlaybackEngine() {
+        playbackNode?.stop()
+        playbackEngine?.stop()
+        playbackNode = nil
+        playbackEngine = nil
+    }
+
     private func finish() {
         let callback = onFinished
         onFinished = nil
+        teardownPlaybackEngine()
         callback?()
+    }
+
+    // MARK: - Background keep-alive
+
+    /// While a bridge turn is pending, loop a silent buffer so iOS keeps
+    /// the app (and its polling) alive in the background and the reply can
+    /// start playing the moment it arrives, even if the user has switched
+    /// to another app. Requires the `audio` background mode (project.yml)
+    /// and an active playback audio session.
+    func startKeepAlive() {
+        guard !keepAliveRunning,
+              let format = AVAudioFormat(commonFormat: .pcmFormatInt16,
+                                         sampleRate: 24_000,
+                                         channels: 1,
+                                         interleaved: true),
+              let buffer = AVAudioPCMBuffer(pcmFormat: format,
+                                            frameCapacity: 24_000)
+        else { return }
+        buffer.frameLength = 24_000 // 1 second of zeros (silence)
+
+        activatePlaybackSession()
+
+        if !keepAliveAttached {
+            keepAliveEngine.attach(keepAliveNode)
+            keepAliveEngine.connect(keepAliveNode, to: keepAliveEngine.mainMixerNode, format: format)
+            keepAliveAttached = true
+        }
+        do {
+            try keepAliveEngine.start()
+        } catch {
+            return
+        }
+        keepAliveNode.scheduleBuffer(buffer, at: nil, options: .loops, completionHandler: nil)
+        keepAliveNode.play()
+        keepAliveRunning = true
+    }
+
+    func stopKeepAlive() {
+        guard keepAliveRunning else { return }
+        keepAliveNode.stop()
+        keepAliveEngine.stop()
+        keepAliveRunning = false
     }
 }
 
