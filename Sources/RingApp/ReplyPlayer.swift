@@ -19,6 +19,9 @@ final class ReplyPlayer: NSObject {
     private let engine = AVAudioEngine()
     private let node = AVAudioPlayerNode()
     private var nodeAttached = false
+    private let keepAliveNode = AVAudioPlayerNode()
+    private var keepAliveAttached = false
+    private var keepAliveRunning = false
     private let synthesizer = AVSpeechSynthesizer()
     private var onFinished: (() -> Void)?
 
@@ -49,10 +52,54 @@ final class ReplyPlayer: NSObject {
         if synthesizer.isSpeaking {
             synthesizer.stopSpeaking(at: .immediate)
         }
+        stopKeepAlive()
         if engine.isRunning {
             node.stop()
             engine.stop()
         }
+    }
+
+    // MARK: - Background keep-alive
+
+    /// While a bridge turn is pending, loop a silent buffer so iOS keeps
+    /// the app (and its polling) alive in the background and the reply can
+    /// start playing the moment it arrives, even if the user has switched
+    /// to another app. Requires the `audio` background mode (project.yml)
+    /// and an active playAndRecord/playback audio session.
+    func startKeepAlive() {
+        guard !keepAliveRunning,
+              let format = AVAudioFormat(commonFormat: .pcmFormatInt16,
+                                         sampleRate: 24_000,
+                                         channels: 1,
+                                         interleaved: true),
+              let buffer = AVAudioPCMBuffer(pcmFormat: format,
+                                            frameCapacity: 24_000)
+        else { return }
+        buffer.frameLength = 24_000 // 1 second of zeros (silence)
+
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playAndRecord, mode: .spokenAudio, options: [])
+        try? session.setActive(true, options: [])
+
+        if !keepAliveAttached {
+            engine.attach(keepAliveNode)
+            engine.connect(keepAliveNode, to: engine.mainMixerNode, format: format)
+            keepAliveAttached = true
+        }
+        do {
+            try engine.start()
+        } catch {
+            return
+        }
+        keepAliveNode.scheduleBuffer(buffer, at: nil, options: .loops, completionHandler: nil)
+        keepAliveNode.play()
+        keepAliveRunning = true
+    }
+
+    func stopKeepAlive() {
+        guard keepAliveRunning else { return }
+        keepAliveNode.stop()
+        keepAliveRunning = false
     }
 
     // MARK: - PCM playback (24 kHz / 16-bit / mono, as produced by the bridge)

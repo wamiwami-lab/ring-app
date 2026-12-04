@@ -107,6 +107,10 @@ final class AppState: ObservableObject {
                 }
                 pendingTurnId = turnId
                 pendingUserText = text
+                // Keep the app alive in the background so polling
+                // continues and the reply can play even if the user
+                // switches apps while waiting.
+                player.startKeepAlive()
                 await awaitPendingResult()
             } catch {
                 phase = .error(error.localizedDescription)

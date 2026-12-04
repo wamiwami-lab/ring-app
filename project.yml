@@ -18,6 +18,11 @@ targets:
       properties:
         CFBundleDisplayName: RingApp
         UILaunchStoryboardName: ""
+        # Background audio: while a turn is pending, the app loops silence
+        # to stay alive so polling continues and the reply can start playing
+        # even while the user is in another app.
+        UIBackgroundModes:
+          - audio
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
         UISupportedInterfaceOrientations:
