@@ -113,13 +113,30 @@ final class ReplyPlayer: NSObject {
     }
 
     private func teardownPlaybackEngine() {
-        playbackNode?.stop()
-        playbackEngine?.stop()
+        let engine = playbackEngine
+        let node = playbackNode
         playbackNode = nil
         playbackEngine = nil
+        node?.stop()
+        if let engine {
+            // Stop the engine off the current thread and slightly later:
+            // finish() can be called from the player node's buffer
+            // completion handler, and stopping the engine synchronously
+            // inside that callback crashed the app right as a reply ended.
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.15) {
+                engine.stop()
+            }
+        }
     }
 
     private func finish() {
+        // Buffer completion handlers and synthesizer delegate callbacks
+        // arrive on background queues; do all state changes on the main
+        // queue so engine teardown never runs inside a render callback.
+        if !Thread.isMainThread {
+            DispatchQueue.main.async { [weak self] in self?.finish() }
+            return
+        }
         let callback = onFinished
         onFinished = nil
         teardownPlaybackEngine()
