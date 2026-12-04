@@ -10,21 +10,23 @@ struct BridgeResponse {
     let isMock: Bool
 }
 
-/// Client for the K70 bridge.
+/// Client for the K70 bridge (async start + polling).
 ///
-/// Real bridge API (to be built on K70 after the phase-0 musegadget
-/// pairing; the bridge is a thin HTTP front for the musegadget resident
-/// service and also synthesizes the reply audio, so no API key lives in
-/// the app):
+/// The Muse turn takes about two minutes, which is far too long to hold
+/// one HTTP request open on a phone: iOS suspends the app when the user
+/// switches away, and the connection dies. So the bridge API is:
 ///
-///   POST {baseURL}/turn
-///   request:  { "text": "<transcribed utterance>" }
-///   response: { "replyText": "<Muse's reply text>",
-///               "audioBase64": "<optional; raw PCM 24 kHz/16-bit/mono, base64>" }
+///   POST {baseURL}/turn        { "text": "<utterance>" }
+///     -> 202 { "turnId": "<id>" }        (409 while another turn runs)
+///   GET  {baseURL}/result/<turnId>
+///     -> { "status": "pending" }
+///      | { "status": "done",  "replyText": "...", "audioBase64": "..." }
+///      | { "status": "error", "error": "..." }
 ///
-/// Until the bridge exists — and whenever it is unreachable — every call
-/// falls back to a mock response so the rest of the pipeline can be
-/// exercised end to end.
+/// Results are kept server-side for 15 minutes, so polling can pause while
+/// the app is backgrounded and resume on return. The mock fallback is used
+/// only when the bridge cannot be reached at all, the turn errors, or the
+/// wait exceeds the deadline.
 final class BridgeClient {
     /// UserDefaults key for the user-editable bridge base URL.
     static let urlDefaultsKey = "bridgeURL"
@@ -37,37 +39,81 @@ final class BridgeClient {
         return url
     }
 
-    private struct WireResponse: Decodable {
-        let replyText: String
-        let audioBase64: String?
+    private struct StartResponse: Decodable {
+        let turnId: String
     }
 
-    /// Send one utterance text and return the reply. Never throws: any
-    /// failure (unconfigured, network, HTTP, decode) becomes a mock.
-    func sendTurn(text: String) async -> BridgeResponse {
-        guard let base = configuredURL else { return Self.mock(for: text) }
-        do {
-            var request = URLRequest(url: base.appendingPathComponent("turn"))
-            request.httpMethod = "POST"
-            // The bridge turn includes Muse thinking time plus TTS
-            // synthesis on K70; allow generous but bounded time.
-            request.timeoutInterval = 360
-            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            request.httpBody = try JSONSerialization.data(withJSONObject: ["text": text])
+    private struct ResultResponse: Decodable {
+        let status: String
+        let replyText: String?
+        let audioBase64: String?
+        let error: String?
+    }
 
-            let (data, response) = try await URLSession.shared.data(for: request)
-            guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
-                return Self.mock(for: text)
+    /// Start a turn on the bridge. Returns the turnId, or nil when the
+    /// bridge is unreachable. A 409 (previous turn still running) is
+    /// retried for a while before giving up.
+    func startTurn(text: String) async -> String? {
+        guard let base = configuredURL else { return nil }
+        for attempt in 0..<8 {
+            do {
+                var request = URLRequest(url: base.appendingPathComponent("turn"))
+                request.httpMethod = "POST"
+                request.timeoutInterval = 20
+                request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                request.httpBody = try JSONSerialization.data(withJSONObject: ["text": text])
+                let (data, response) = try await URLSession.shared.data(for: request)
+                guard let http = response as? HTTPURLResponse else { return nil }
+                if http.statusCode == 202 {
+                    return try JSONDecoder().decode(StartResponse.self, from: data).turnId
+                }
+                if http.statusCode == 409 && attempt < 7 {
+                    try? await Task.sleep(nanoseconds: 10_000_000_000)
+                    continue
+                }
+                return nil
+            } catch {
+                return nil
             }
-            let decoded = try JSONDecoder().decode(WireResponse.self, from: data)
-            return BridgeResponse(
-                replyText: decoded.replyText,
-                audioBase64: decoded.audioBase64,
-                isMock: false
-            )
-        } catch {
-            return Self.mock(for: text)
         }
+        return nil
+    }
+
+    /// Poll the bridge until the turn finishes or the deadline passes.
+    /// Individual poll failures (including the app having been suspended)
+    /// are retried, never fatal. Returns nil on error status or timeout;
+    /// the caller may re-enter with the same turnId to keep waiting.
+    func pollResult(turnId: String, deadline: Date) async -> BridgeResponse? {
+        guard let base = configuredURL else { return nil }
+        let url = base.appendingPathComponent("result").appendingPathComponent(turnId)
+        while Date() < deadline {
+            do {
+                var request = URLRequest(url: url)
+                request.timeoutInterval = 15
+                let (data, response) = try await URLSession.shared.data(for: request)
+                if let http = response as? HTTPURLResponse, http.statusCode == 200 {
+                    let decoded = try JSONDecoder().decode(ResultResponse.self, from: data)
+                    switch decoded.status {
+                    case "done":
+                        guard let reply = decoded.replyText else { return nil }
+                        return BridgeResponse(
+                            replyText: reply,
+                            audioBase64: decoded.audioBase64,
+                            isMock: false
+                        )
+                    case "error":
+                        return nil
+                    default:
+                        break // pending: keep polling
+                    }
+                }
+            } catch {
+                // Transient (suspension, network blip): keep polling.
+            }
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            if Task.isCancelled { return nil }
+        }
+        return nil
     }
 
     static func mock(for text: String) -> BridgeResponse {

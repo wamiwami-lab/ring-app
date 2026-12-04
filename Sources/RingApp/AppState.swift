@@ -1,5 +1,6 @@
 import Foundation
 import Speech
+import UIKit
 
 /// One finished turn, kept in the in-app history.
 struct Turn: Codable, Identifiable {
@@ -42,8 +43,24 @@ final class AppState: ObservableObject {
 
     private static let turnsDefaultsKey = "turns.v1"
 
+    /// Turn currently waiting on the bridge. Kept so polling can resume
+    /// after the app has been backgrounded (the bridge holds the result
+    /// server-side for 15 minutes).
+    private var pendingTurnId: String?
+    private var pendingUserText: String?
+    private var isPolling = false
+
     init() {
         loadTurns()
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.willEnterForegroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.resumePendingTurnIfNeeded()
+            }
+        }
     }
 
     // MARK: - Permissions
@@ -84,33 +101,78 @@ final class AppState: ObservableObject {
                 }
                 lastTranscript = text
                 phase = .waitingBridge
-                let response = await bridge.sendTurn(text: text)
-                phase = .playing
-                let kind = player.play(response) { [weak self] in
-                    Task { @MainActor [weak self] in
-                        guard let self, self.phase == .playing else { return }
-                        self.phase = .idle
-                    }
+                guard let turnId = await bridge.startTurn(text: text) else {
+                    finishTurn(userText: text, response: BridgeClient.mock(for: text))
+                    return
                 }
-                let turn = Turn(
-                    id: UUID(),
-                    date: Date(),
-                    userText: text,
-                    replyText: response.replyText,
-                    usedMock: response.isMock,
-                    usedJarvisAudio: kind == .jarvisPCM
-                )
-                turns.insert(turn, at: 0)
-                saveTurns()
+                pendingTurnId = turnId
+                pendingUserText = text
+                await awaitPendingResult()
             } catch {
                 phase = .error(error.localizedDescription)
             }
         }
     }
 
+    /// Poll the bridge for the pending turn's result and finish the turn.
+    /// Safe to re-enter after a foreground return: if the earlier polling
+    /// task died while suspended, this starts a fresh one for the same
+    /// turnId.
+    private func awaitPendingResult() async {
+        guard let turnId = pendingTurnId, let userText = pendingUserText,
+              !isPolling else { return }
+        isPolling = true
+        let response = await bridge.pollResult(
+            turnId: turnId,
+            deadline: Date().addingTimeInterval(360)
+        )
+        isPolling = false
+        guard pendingTurnId == turnId else { return } // superseded / reset
+        pendingTurnId = nil
+        pendingUserText = nil
+        if let response {
+            finishTurn(userText: userText, response: response)
+        } else if Task.isCancelled {
+            // Suspended or cancelled mid-wait: stay in .waitingBridge; the
+            // foreground observer re-enters polling.
+            pendingTurnId = turnId
+            pendingUserText = userText
+        } else {
+            finishTurn(userText: userText, response: BridgeClient.mock(for: userText))
+        }
+    }
+
+    private func resumePendingTurnIfNeeded() {
+        guard phase == .waitingBridge, pendingTurnId != nil, !isPolling else { return }
+        Task { await awaitPendingResult() }
+    }
+
+    /// Play a finished response and record it in the history.
+    private func finishTurn(userText: String, response: BridgeResponse) {
+        phase = .playing
+        let kind = player.play(response) { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.phase == .playing else { return }
+                self.phase = .idle
+            }
+        }
+        let turn = Turn(
+            id: UUID(),
+            date: Date(),
+            userText: userText,
+            replyText: response.replyText,
+            usedMock: response.isMock,
+            usedJarvisAudio: kind == .jarvisPCM
+        )
+        turns.insert(turn, at: 0)
+        saveTurns()
+    }
+
     /// Dismiss an error banner / stop any ongoing playback.
     func resetToIdle() {
         player.stop()
+        pendingTurnId = nil
+        pendingUserText = nil
         phase = .idle
     }
 
