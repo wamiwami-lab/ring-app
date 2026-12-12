@@ -36,9 +36,40 @@ final class ReplyPlayer: NSObject {
     private var currentUtterance: AVSpeechUtterance?
     private var watchdog: DispatchWorkItem?
 
+    /// True while the caller wants background keep-alive; used to resume
+    /// after an audio-session interruption (phone call, alarm, another
+    /// app taking audio focus).
+    private var wantsKeepAlive = false
+
     override init() {
         super.init()
         synthesizer.delegate = self
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleInterruption(_:)),
+            name: AVAudioSession.interruptionNotification,
+            object: AVAudioSession.sharedInstance()
+        )
+    }
+
+    @objc private func handleInterruption(_ note: Notification) {
+        guard let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+              let type = AVAudioSession.InterruptionType(rawValue: raw)
+        else { return }
+        switch type {
+        case .began:
+            // System took the audio session; engines are paused by iOS.
+            keepAliveRunning = false
+        case .ended:
+            let optionsRaw = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+            let options = AVAudioSession.InterruptionOptions(rawValue: optionsRaw)
+            if options.contains(.shouldResume) {
+                if wantsKeepAlive { startKeepAlive() }
+                playbackNode?.play()
+            }
+        @unknown default:
+            break
+        }
     }
 
     /// Play a reply. Returns the route used; `onFinished` fires once when
@@ -96,7 +127,10 @@ final class ReplyPlayer: NSObject {
     /// re-selects .playAndRecord when the next recording starts.
     private func activatePlaybackSession() {
         let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playback, mode: .spokenAudio, options: [])
+        // duckOthers: music from another app is lowered while the reply
+        // plays and comes back afterwards, instead of being stopped.
+        try? session.setCategory(.playback, mode: .spokenAudio,
+                                 options: [.duckOthers])
         try? session.setActive(true, options: [])
     }
 
@@ -182,6 +216,7 @@ final class ReplyPlayer: NSObject {
     /// to another app. Requires the `audio` background mode (project.yml)
     /// and an active playback audio session.
     func startKeepAlive() {
+        wantsKeepAlive = true
         guard !keepAliveRunning,
               let format = AVAudioFormat(commonFormat: .pcmFormatInt16,
                                          sampleRate: 24_000,
@@ -210,6 +245,7 @@ final class ReplyPlayer: NSObject {
     }
 
     func stopKeepAlive() {
+        wantsKeepAlive = false
         guard keepAliveRunning else { return }
         keepAliveNode.stop()
         keepAliveEngine.stop()
