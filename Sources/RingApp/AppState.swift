@@ -35,8 +35,13 @@ final class AppState: ObservableObject {
     @Published private(set) var lastTranscript: String?
     @Published private(set) var micGranted = false
     @Published private(set) var speechGranted = false
+    @Published private(set) var ringState: RingConnectionState = .searching
 
     private let input: AudioInputSource = MicrophoneInput()
+    private let ring = RingBLE()
+    /// True while the current recording comes from the ring, so the PTT
+    /// button cannot end it early.
+    private var recordingFromRing = false
     private let transcriber = SpeechTranscriber()
     private let bridge = BridgeClient()
     private let player = ReplyPlayer()
@@ -52,6 +57,24 @@ final class AppState: ObservableObject {
 
     init() {
         loadTurns()
+        ring.onStateChange = { [weak self] state in
+            Task { @MainActor [weak self] in self?.ringState = state }
+        }
+        ring.onRecordingStarted = { [weak self] in
+            Task { @MainActor [weak self] in self?.ringRecordingStarted() }
+        }
+        ring.onRecordingFinished = { [weak self] url in
+            Task { @MainActor [weak self] in self?.ringRecordingFinished(url) }
+        }
+        ring.onRecordingCancelled = { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.recordingFromRing else { return }
+                self.recordingFromRing = false
+                self.player.stopKeepAlive()
+                self.phase = .idle
+            }
+        }
+        ringState = ring.state
         NotificationCenter.default.addObserver(
             forName: UIApplication.willEnterForegroundNotification,
             object: nil,
@@ -75,7 +98,7 @@ final class AppState: ObservableObject {
     // MARK: - PTT
 
     func beginRecording() {
-        guard phase == .idle else { return }
+        guard phase == .idle, !recordingFromRing else { return }
         do {
             try input.startRecording()
             phase = .recording
@@ -85,17 +108,46 @@ final class AppState: ObservableObject {
     }
 
     func finishRecordingAndSend() {
-        guard phase == .recording else { return }
+        guard phase == .recording, !recordingFromRing else { return }
         guard let fileURL = input.stopRecording() else {
             phase = .idle
             return
         }
+        transcribeAndSend(fileURL: fileURL)
+    }
+
+    // MARK: - Ring (BLE) input
+
+    private func ringRecordingStarted() {
+        guard phase == .idle || isErrorPhase else { return }
+        recordingFromRing = true
+        phase = .recording
+        // Keep the app alive from the very start of the utterance so the
+        // whole turn completes even with the phone asleep: BLE wake ->
+        // recording -> transcription -> bridge polling -> reply playback.
+        player.startKeepAlive()
+    }
+
+    private func ringRecordingFinished(_ fileURL: URL) {
+        guard recordingFromRing else { return }
+        recordingFromRing = false
+        transcribeAndSend(fileURL: fileURL)
+    }
+
+    private var isErrorPhase: Bool {
+        if case .error = phase { return true }
+        return false
+    }
+
+    /// Shared pipeline for both inputs: transcribe -> bridge -> play.
+    private func transcribeAndSend(fileURL: URL) {
         phase = .transcribing
         Task {
             do {
                 let text = try await transcriber.transcribe(fileURL: fileURL)
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !text.isEmpty else {
+                    player.stopKeepAlive()
                     phase = .error("聞き取れませんでした。もう一度お試しください。")
                     return
                 }
@@ -113,6 +165,7 @@ final class AppState: ObservableObject {
                 player.startKeepAlive()
                 await awaitPendingResult()
             } catch {
+                player.stopKeepAlive()
                 phase = .error(error.localizedDescription)
             }
         }

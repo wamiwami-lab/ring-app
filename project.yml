@@ -23,10 +23,15 @@ targets:
         # even while the user is in another app.
         UIBackgroundModes:
           - audio
+          # BLE central: a START notification from the ring wakes the app
+          # even while the phone is asleep, so a turn can run end to end
+          # without opening the app.
+          - bluetooth-central
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
+        NSBluetoothAlwaysUsageDescription: "指輪マイクとBluetoothで接続し、発話の音声を受け取るために使用します。"
         NSMicrophoneUsageDescription: "ボタンを押している間の発話を録音するためにマイクを使用します。将来は指輪マイクからの音声も受け取ります。"
         NSSpeechRecognitionUsageDescription: "録音した発話を文字に起こして自分のClaudeへ送るために音声認識を使用します。"
         NSLocalNetworkUsageDescription: "自宅サーバー（K70）のブリッジ経由で発話を送り、返信音声を受け取るためにローカルネットワークへのアクセスが必要です。"

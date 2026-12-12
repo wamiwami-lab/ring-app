@@ -12,6 +12,14 @@ struct MainView: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 28) {
+                Label(state.ringState.label,
+                      systemImage: state.ringState == .connected
+                          ? "dot.radiowaves.left.and.right"
+                          : "antenna.radiowaves.left.and.right.slash")
+                    .font(.footnote)
+                    .foregroundStyle(state.ringState == .connected
+                                     ? Color.green : Color.secondary)
+
                 statusArea
                     .frame(minHeight: 120)
                     .padding(.horizontal)
@@ -111,7 +119,7 @@ struct MainView: View {
     private var hintText: String {
         switch state.phase {
         case .recording: return "離すと送信します"
-        case .idle: return "長押しで録音"
+        case .idle: return "長押しで録音（指輪のボタンでもOK）"
         default: return " "
         }
     }
