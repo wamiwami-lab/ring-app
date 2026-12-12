@@ -30,6 +30,11 @@ final class ReplyPlayer: NSObject {
     private var keepAliveRunning = false
     private let synthesizer = AVSpeechSynthesizer()
     private var onFinished: (() -> Void)?
+    /// Incremented per play() so stale callbacks (e.g. didCancel from
+    /// stopping the previous utterance) cannot finish the new playback.
+    private var generation = 0
+    private var currentUtterance: AVSpeechUtterance?
+    private var watchdog: DispatchWorkItem?
 
     override init() {
         super.init()
@@ -41,20 +46,42 @@ final class ReplyPlayer: NSObject {
     @discardableResult
     func play(_ response: BridgeResponse, onFinished: @escaping () -> Void) -> PlaybackKind {
         stop()
+        generation += 1
+        let gen = generation
         self.onFinished = onFinished
         activatePlaybackSession()
         if let audioBase64 = response.audioBase64,
            let data = Data(base64Encoded: audioBase64),
-           playPCM(data) {
+           playPCM(data, generation: gen) {
+            // Watchdog: never let a missing completion callback wedge
+            // the pipeline in .playing (observed with mock replies).
+            let seconds = Double(data.count) / 48_000.0 + 5
+            armWatchdog(generation: gen, after: seconds)
             return .jarvisPCM
         }
         let utterance = AVSpeechUtterance(string: response.replyText)
         utterance.voice = AVSpeechSynthesisVoice(language: "ja-JP")
+        currentUtterance = utterance
         synthesizer.speak(utterance)
+        let seconds = min(60, Double(response.replyText.count) * 0.3 + 5)
+        armWatchdog(generation: gen, after: seconds)
         return .iosTTS
     }
 
+    private func armWatchdog(generation gen: Int, after seconds: Double) {
+        watchdog?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, self.generation == gen else { return }
+            self.finish()
+        }
+        watchdog = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: item)
+    }
+
     func stop() {
+        watchdog?.cancel()
+        watchdog = nil
+        currentUtterance = nil
         onFinished = nil
         if synthesizer.isSpeaking {
             synthesizer.stopSpeaking(at: .immediate)
@@ -75,7 +102,7 @@ final class ReplyPlayer: NSObject {
 
     // MARK: - PCM playback (24 kHz / 16-bit / mono, as produced by the bridge)
 
-    private func playPCM(_ data: Data) -> Bool {
+    private func playPCM(_ data: Data, generation gen: Int) -> Bool {
         let byteCount = data.count - (data.count % 2)
         guard byteCount >= 2,
               let format = AVAudioFormat(commonFormat: .pcmFormatInt16,
@@ -106,7 +133,8 @@ final class ReplyPlayer: NSObject {
         playbackEngine = engine
         playbackNode = node
         node.scheduleBuffer(buffer) { [weak self] in
-            self?.finish()
+            guard let self, self.generation == gen else { return }
+            self.finish()
         }
         node.play()
         return true
@@ -137,6 +165,9 @@ final class ReplyPlayer: NSObject {
             DispatchQueue.main.async { [weak self] in self?.finish() }
             return
         }
+        watchdog?.cancel()
+        watchdog = nil
+        currentUtterance = nil
         let callback = onFinished
         onFinished = nil
         teardownPlaybackEngine()
@@ -189,11 +220,13 @@ final class ReplyPlayer: NSObject {
 extension ReplyPlayer: AVSpeechSynthesizerDelegate {
     func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer,
                            didFinish utterance: AVSpeechUtterance) {
+        guard utterance === currentUtterance else { return }
         finish()
     }
 
     func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer,
                            didCancel utterance: AVSpeechUtterance) {
+        guard utterance === currentUtterance else { return }
         finish()
     }
 }

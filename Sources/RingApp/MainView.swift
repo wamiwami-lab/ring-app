@@ -70,6 +70,8 @@ struct MainView: View {
                 ProgressView("Museの返信を待っています…")
             case .playing:
                 Label("返信を再生中…", systemImage: "speaker.wave.2.fill")
+                Button("止める") { state.resetToIdle() }
+                    .font(.footnote)
             case .error(let message):
                 Text(message)
                     .foregroundStyle(.red)
