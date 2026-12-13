@@ -17,6 +17,28 @@ struct Turn: Codable, Identifiable {
     let voiceRoute: String?
 }
 
+/// Transcription route. Kanaria (via the K70 bridge) is far more robust
+/// in noise than iOS Speech, which often detects no speech at all in a
+/// station; iOS Speech stays as the offline fallback.
+enum STTRoute: String, CaseIterable {
+    case auto       // Kanaria first, iOS Speech on failure/empty
+    case kanaria    // Kanaria only
+    case ios        // iOS Speech first, Kanaria on failure/empty
+
+    static let defaultsKey = "sttRoute"
+    static var current: STTRoute {
+        STTRoute(rawValue: UserDefaults.standard.string(forKey: defaultsKey)
+            ?? "") ?? .auto
+    }
+    var label: String {
+        switch self {
+        case .auto: return "自動（Kanaria優先）"
+        case .kanaria: return "Kanariaのみ（K70）"
+        case .ios: return "iOS標準優先"
+        }
+    }
+}
+
 /// Pipeline phase for the main screen's status display.
 enum Phase: Equatable {
     case idle
@@ -108,7 +130,11 @@ final class AppState: ObservableObject {
         speechGranted = await SpeechTranscriber.requestAuthorization() == .authorized
     }
 
-    var permissionsOK: Bool { micGranted && speechGranted }
+    /// Mic is always required. Speech authorization is only required
+    /// when the iOS recognizer may run; Kanaria-only works without it.
+    var permissionsOK: Bool {
+        micGranted && (speechGranted || STTRoute.current == .kanaria)
+    }
 
     // MARK: - PTT
 
@@ -159,8 +185,7 @@ final class AppState: ObservableObject {
         phase = .transcribing
         Task {
             do {
-                let text = try await transcriber.transcribe(fileURL: fileURL)
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let text = try await transcribe(fileURL: fileURL)
                 guard !text.isEmpty else {
                     player.stopKeepAlive()
                     phase = .error("聞き取れませんでした。もう一度お試しください。")
@@ -186,6 +211,30 @@ final class AppState: ObservableObject {
                 player.stopKeepAlive()
                 phase = .error(error.localizedDescription)
             }
+        }
+    }
+
+    /// Transcribe with the configured route, falling back to the other
+    /// recognizer when the first fails or hears nothing (the station
+    /// case: iOS Speech returns empty in noise, Kanaria still hears).
+    private func transcribe(fileURL: URL) async throws -> String {
+        func viaKanaria() async -> String? {
+            await bridge.transcribe(fileURL: fileURL)
+        }
+        func viaIOS() async -> String? {
+            let text = try? await transcriber.transcribe(fileURL: fileURL)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return (text?.isEmpty ?? true) ? nil : text
+        }
+        switch STTRoute.current {
+        case .auto:
+            if let text = await viaKanaria() { return text }
+            return await viaIOS() ?? ""
+        case .kanaria:
+            return await viaKanaria() ?? ""
+        case .ios:
+            if let text = await viaIOS() { return text }
+            return await viaKanaria() ?? ""
         }
     }
 
