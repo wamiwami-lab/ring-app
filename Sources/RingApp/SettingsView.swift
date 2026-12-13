@@ -5,6 +5,8 @@ struct SettingsView: View {
     @EnvironmentObject private var state: AppState
     @AppStorage(BridgeClient.urlDefaultsKey)
     private var bridgeURL: String = Config.defaultBridgeURLString
+    @AppStorage(STTRoute.defaultsKey)
+    private var sttRoute: String = STTRoute.auto.rawValue
 
     var body: some View {
         NavigationStack {
@@ -23,6 +25,18 @@ struct SettingsView: View {
                     Text("自宅サーバーK70のブリッジのアドレスです。常にTailscale経由（100.100.226.11）で接続するので、自宅でも外出先でも同じアドレスのままで大丈夫です。iPhoneのTailscaleをONにしておいてください。")
                 }
 
+                Section {
+                    Picker("文字起こし経路", selection: $sttRoute) {
+                        ForEach(STTRoute.allCases, id: \.rawValue) { route in
+                            Text(route.label).tag(route.rawValue)
+                        }
+                    }
+                } header: {
+                    Text("文字起こし")
+                } footer: {
+                    Text("KanariaはK70上の音声認識で、駅などの騒音下でもiOS標準より聞き取れます。自動ではKanariaを先に試し、届かない・聞き取れないときにiOS標準へ切り替えます。録音音声はブリッジ経由でK70へ送られます（保存はされません）。")
+                }
+
                 IrodoriSettingsSection(voice: state.voice)
 
                 Section {
@@ -36,7 +50,7 @@ struct SettingsView: View {
                 }
 
                 Section {
-                    LabeledContent("文字起こし", value: "iOS標準（Speech・日本語）")
+                    LabeledContent("文字起こし", value: "Kanaria（K70）/ iOS標準")
                     LabeledContent("入力", value: "iPhoneマイク / 指輪マイク（BLE）")
                 } header: {
                     Text("このアプリについて")
