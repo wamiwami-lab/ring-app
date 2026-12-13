@@ -21,7 +21,7 @@ struct Turn: Codable, Identifiable {
 /// in noise than iOS Speech, which often detects no speech at all in a
 /// station; iOS Speech stays as the offline fallback.
 enum STTRoute: String, CaseIterable {
-    case auto       // Kanaria first, iOS Speech on failure/empty
+    case auto       // both in parallel, first non-empty result wins
     case kanaria    // Kanaria only
     case ios        // iOS Speech first, Kanaria on failure/empty
 
@@ -32,9 +32,58 @@ enum STTRoute: String, CaseIterable {
     }
     var label: String {
         switch self {
-        case .auto: return "自動（Kanaria優先）"
+        case .auto: return "自動（並行）"
         case .kanaria: return "Kanariaのみ（K70）"
         case .ios: return "iOS標準優先"
+        }
+    }
+}
+
+/// First-non-empty-wins race between two transcription attempts.
+/// Thread-safe; the losing task is cancelled as soon as a winner lands,
+/// and the continuation resumes exactly once.
+private final class RaceState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var tasks: [Task<Void, Never>] = []
+    private var finishedCount = 0
+    private var resumed = false
+    private let continuation: CheckedContinuation<String, Never>
+
+    init(continuation: CheckedContinuation<String, Never>) {
+        self.continuation = continuation
+    }
+
+    func start(_ attempt: @escaping @Sendable () async -> String?) {
+        let task = Task { [self] in
+            finish(await attempt())
+        }
+        lock.lock()
+        tasks.append(task)
+        let alreadyResumed = resumed
+        lock.unlock()
+        if alreadyResumed { task.cancel() }
+    }
+
+    private func finish(_ text: String?) {
+        lock.lock()
+        if resumed {
+            lock.unlock()
+            return
+        }
+        if let text {
+            resumed = true
+            let losers = tasks
+            lock.unlock()
+            losers.forEach { $0.cancel() }
+            continuation.resume(returning: text)
+            return
+        }
+        finishedCount += 1
+        let bothDone = finishedCount >= 2
+        if bothDone { resumed = true }
+        lock.unlock()
+        if bothDone {
+            continuation.resume(returning: "")
         }
     }
 }
@@ -214,9 +263,11 @@ final class AppState: ObservableObject {
         }
     }
 
-    /// Transcribe with the configured route, falling back to the other
-    /// recognizer when the first fails or hears nothing (the station
-    /// case: iOS Speech returns empty in noise, Kanaria still hears).
+    /// Transcribe with the configured route. Auto runs both recognizers
+    /// in parallel and takes the first non-empty result: in quiet places
+    /// iOS Speech returns almost immediately, while in station noise it
+    /// hears nothing and the slower Kanaria result wins instead of
+    /// serializing the two waits. The loser is cancelled.
     private func transcribe(fileURL: URL) async throws -> String {
         func viaKanaria() async -> String? {
             await bridge.transcribe(fileURL: fileURL)
@@ -228,13 +279,25 @@ final class AppState: ObservableObject {
         }
         switch STTRoute.current {
         case .auto:
-            if let text = await viaKanaria() { return text }
-            return await viaIOS() ?? ""
+            return await Self.raceTranscribers(viaKanaria, viaIOS)
         case .kanaria:
             return await viaKanaria() ?? ""
         case .ios:
             if let text = await viaIOS() { return text }
             return await viaKanaria() ?? ""
+        }
+    }
+
+    /// Race two transcription attempts; first non-empty result wins and
+    /// cancels the other. Empty string only when both heard nothing.
+    private static func raceTranscribers(
+        _ first: @escaping @Sendable () async -> String?,
+        _ second: @escaping @Sendable () async -> String?
+    ) async -> String {
+        await withCheckedContinuation { continuation in
+            let state = RaceState(continuation: continuation)
+            state.start(first)
+            state.start(second)
         }
     }
 
