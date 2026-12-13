@@ -31,6 +31,26 @@ final class BridgeClient {
     /// UserDefaults key for the user-editable bridge base URL.
     static let urlDefaultsKey = "bridgeURL"
 
+    init() {
+        Self.migrateLegacyDefaultIfNeeded()
+    }
+
+    /// The bridge is always reached over Tailscale now. If the saved URL
+    /// is still the old LAN default (which only worked on home Wi-Fi),
+    /// rewrite it to the tailnet default so existing installs switch
+    /// over without a manual edit. Any other saved value is a manual
+    /// override and is respected as-is.
+    static func migrateLegacyDefaultIfNeeded() {
+        guard let saved = UserDefaults.standard.string(forKey: urlDefaultsKey)
+        else { return }
+        var trimmed = saved.trimmingCharacters(in: .whitespacesAndNewlines)
+        while trimmed.hasSuffix("/") { trimmed.removeLast() }
+        if trimmed == Config.legacyDefaultBridgeURLString {
+            UserDefaults.standard.set(
+                Config.defaultBridgeURLString, forKey: urlDefaultsKey)
+        }
+    }
+
     var configuredURL: URL? {
         let raw = UserDefaults.standard.string(forKey: Self.urlDefaultsKey)
             ?? Config.defaultBridgeURLString
