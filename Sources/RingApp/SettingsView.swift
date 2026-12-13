@@ -20,7 +20,7 @@ struct SettingsView: View {
                 } header: {
                     Text("ブリッジ（K70）")
                 } footer: {
-                    Text("自宅サーバーK70のブリッジのアドレスです。自宅ではLAN（192.168.11.100）、外出先ではTailscale（100.100.226.11）に書き換えてください。")
+                    Text("自宅サーバーK70のブリッジのアドレスです。常にTailscale経由（100.100.226.11）で接続するので、自宅でも外出先でも同じアドレスのままで大丈夫です。iPhoneのTailscaleをONにしておいてください。")
                 }
 
                 IrodoriSettingsSection(voice: state.voice)
