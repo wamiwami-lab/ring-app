@@ -136,6 +136,37 @@ final class BridgeClient {
         return nil
     }
 
+    private struct STTResponse: Decodable {
+        let text: String
+    }
+
+    /// Transcribe a recorded WAV via the bridge's Kanaria STT relay
+    /// (POST /stt). Far more robust in station noise than the on-device
+    /// recognizer, which often detects no speech at all there. Returns
+    /// nil when the bridge/Kanaria is unreachable or heard nothing; the
+    /// caller then falls back to iOS Speech.
+    func transcribe(fileURL: URL) async -> String? {
+        guard let base = configuredURL,
+              let wav = try? Data(contentsOf: fileURL), !wav.isEmpty
+        else { return nil }
+        do {
+            var request = URLRequest(url: base.appendingPathComponent("stt"))
+            request.httpMethod = "POST"
+            request.timeoutInterval = 60
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try JSONSerialization.data(
+                withJSONObject: ["audioBase64": wav.base64EncodedString()])
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard let http = response as? HTTPURLResponse,
+                  http.statusCode == 200 else { return nil }
+            let text = try JSONDecoder().decode(STTResponse.self, from: data)
+                .text.trimmingCharacters(in: .whitespacesAndNewlines)
+            return text.isEmpty ? nil : text
+        } catch {
+            return nil
+        }
+    }
+
     static func mock(for text: String) -> BridgeResponse {
         let excerpt = String(text.prefix(40))
         return BridgeResponse(
