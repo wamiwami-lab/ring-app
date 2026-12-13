@@ -134,17 +134,24 @@ final class ReplyPlayer: NSObject {
     }
 
     /// Play mono float samples (Irodori synthesis output, 48 kHz) and
-    /// wait for completion. Returns false when playback could not start
-    /// or was interrupted by stop().
-    func playFloatSamplesAndWait(_ samples: [Float], sampleRate: Double) async -> Bool {
+    /// wait for completion. `rate` is a pitch-preserving playback speed
+    /// (1.2 by default for the on-device voice, which speaks slowly).
+    /// Returns false when playback could not start or was interrupted
+    /// by stop().
+    func playFloatSamplesAndWait(
+        _ samples: [Float], sampleRate: Double, rate: Float = 1
+    ) async -> Bool {
         stop()
         generation += 1
         let gen = generation
         activatePlaybackSession()
-        guard playFloatSamples(samples, sampleRate: sampleRate, generation: gen) else {
+        guard playFloatSamples(
+            samples, sampleRate: sampleRate, rate: rate, generation: gen)
+        else {
             return false
         }
-        armWatchdog(generation: gen, after: Double(samples.count) / sampleRate + 5)
+        let seconds = Double(samples.count) / sampleRate / Double(max(rate, 0.1)) + 5
+        armWatchdog(generation: gen, after: seconds)
         return await withCheckedContinuation { continuation in
             playbackContinuation = continuation
         }
@@ -236,7 +243,7 @@ final class ReplyPlayer: NSObject {
     }
 
     private func playFloatSamples(
-        _ samples: [Float], sampleRate: Double, generation gen: Int
+        _ samples: [Float], sampleRate: Double, rate: Float, generation gen: Int
     ) -> Bool {
         guard !samples.isEmpty,
               let format = AVAudioFormat(commonFormat: .pcmFormatFloat32,
@@ -257,7 +264,18 @@ final class ReplyPlayer: NSObject {
         let engine = AVAudioEngine()
         let node = AVAudioPlayerNode()
         engine.attach(node)
-        engine.connect(node, to: engine.mainMixerNode, format: format)
+        if abs(rate - 1) > 0.001 {
+            // Pitch-preserving speed-up. The chorus is already baked
+            // into the samples offline, so it is sped up along with the
+            // voice; at 1.2x the LFO shift is inaudible.
+            let timePitch = AVAudioUnitTimePitch()
+            timePitch.rate = rate
+            engine.attach(timePitch)
+            engine.connect(node, to: timePitch, format: format)
+            engine.connect(timePitch, to: engine.mainMixerNode, format: format)
+        } else {
+            engine.connect(node, to: engine.mainMixerNode, format: format)
+        }
         do {
             try engine.start()
         } catch {

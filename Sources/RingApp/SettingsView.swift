@@ -54,12 +54,19 @@ private struct IrodoriSettingsSection: View {
     @ObservedObject var voice: IrodoriVoice
     @AppStorage(IrodoriVoice.enabledDefaultsKey) private var enabled = true
     @AppStorage(IrodoriVoice.chorusDefaultsKey) private var chorus = true
+    @AppStorage(IrodoriVoice.speedDefaultsKey)
+    private var speed = IrodoriVoice.defaultSpeed
     @State private var confirmingDelete = false
 
     var body: some View {
         Section {
             Toggle("端末内ジャービス声を使う", isOn: $enabled)
             Toggle("コーラスエフェクト", isOn: $chorus)
+            Stepper(value: $speed, in: 0.8...1.6, step: 0.05) {
+                LabeledContent(
+                    "再生速度",
+                    value: String(format: "%.2f倍", speed))
+            }
 
             if voice.downloading {
                 VStack(alignment: .leading, spacing: 8) {

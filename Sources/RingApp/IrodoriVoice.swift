@@ -18,6 +18,10 @@ import UIKit
 final class IrodoriVoice: ObservableObject {
     static let enabledDefaultsKey = "irodoriEnabled"
     static let chorusDefaultsKey = "irodoriChorusEnabled"
+    static let speedDefaultsKey = "irodoriPlaybackSpeed"
+    /// Default playback speed (user decision 2026-12-13: the cloned
+    /// voice speaks slightly slowly, so play it back at 1.2x).
+    static let defaultSpeed = 1.2
 
     /// Speaking style that matched the Jarvis delivery in the trial app.
     static let style = "落ち着いた、丁寧で執事のような話し方。少し低めの声で、ゆっくり明瞭に。"
@@ -44,6 +48,13 @@ final class IrodoriVoice: ObservableObject {
 
     var chorusEnabled: Bool {
         UserDefaults.standard.object(forKey: Self.chorusDefaultsKey) as? Bool ?? true
+    }
+
+    /// Pitch-preserving playback speed for synthesized sentences.
+    var playbackSpeed: Float {
+        let stored = UserDefaults.standard.object(
+            forKey: Self.speedDefaultsKey) as? Double
+        return Float(min(1.6, max(0.8, stored ?? Self.defaultSpeed)))
     }
 
     /// True when the on-device route can be attempted right now.

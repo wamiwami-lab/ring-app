@@ -273,7 +273,7 @@ final class AppState: ObservableObject {
                     }
                     guard playbackToken == token else { return .irodori }
                     let played = await player.playFloatSamplesAndWait(
-                        samples, sampleRate: 48_000)
+                        samples, sampleRate: 48_000, rate: voice.playbackSpeed)
                     guard played else {
                         // Interrupted (stop button) or playback failure.
                         if playbackToken != token { return .irodori }
