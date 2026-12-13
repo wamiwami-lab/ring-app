@@ -2,19 +2,29 @@ import AVFoundation
 import Foundation
 
 /// Which voice route actually spoke a reply.
-enum PlaybackKind {
+enum PlaybackKind: String {
+    /// Synthesized on-device with Irodori TTS (preferred route).
+    case irodori
     /// PCM audio synthesized on K70 (JARVIS voice route).
     case jarvisPCM
     /// On-device AVSpeechSynthesizer fallback.
     case iosTTS
+
+    var historyLabel: String {
+        switch self {
+        case .irodori: return "端末内ジャービス"
+        case .jarvisPCM: return "ジャービス音声"
+        case .iosTTS: return "iOS音声"
+        }
+    }
 }
 
 /// Plays Muse's reply back to the user's earphones.
 ///
-/// Preferred route: the bridge returns PCM audio synthesized on K70 with
-/// the JARVIS voice (OpenAI TTS via the tts-effect proxy). Fallback: when
-/// there is no usable audio (mock mode, bridge without TTS, decode
-/// failure), speak the reply text with the iOS standard voice instead.
+/// Routes, in preference order (orchestrated by AppState): on-device
+/// Irodori synthesis (playFloatSamplesAndWait), then PCM audio synthesized
+/// on K70 with the JARVIS voice (OpenAI TTS via the tts-effect proxy),
+/// then the iOS standard voice when there is no usable audio.
 ///
 /// Playback uses a FRESH AVAudioEngine for every reply. Reusing one
 /// engine across record/play cycles left it in states where the second
@@ -35,6 +45,9 @@ final class ReplyPlayer: NSObject {
     private var generation = 0
     private var currentUtterance: AVSpeechUtterance?
     private var watchdog: DispatchWorkItem?
+    /// Continuation for the async play APIs; resumed exactly once by
+    /// finish() (true) or stop() (false).
+    private var playbackContinuation: CheckedContinuation<Bool, Never>?
 
     /// True while the caller wants background keep-alive; used to resume
     /// after an audio-session interruption (phone call, alarm, another
@@ -94,16 +107,60 @@ final class ReplyPlayer: NSObject {
         utterance.voice = AVSpeechSynthesisVoice(language: "ja-JP")
         currentUtterance = utterance
         synthesizer.speak(utterance)
-        let seconds = min(60, Double(response.replyText.count) * 0.3 + 5)
+        let seconds = Double(response.replyText.count) * 0.3 + 10
         armWatchdog(generation: gen, after: seconds)
         return .iosTTS
+    }
+
+    /// Async wrapper over play(): resolves true when playback finishes,
+    /// false when stop() interrupts it. Used for the bridge/iOS fallback
+    /// route after the on-device route.
+    func playAndWait(_ response: BridgeResponse) async -> PlaybackKind {
+        let kind = play(response) { [weak self] in
+            self?.resumeContinuation(true)
+        }
+        _ = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+            playbackContinuation = continuation
+        }
+        return kind
+    }
+
+    /// Speak plain text with the iOS standard voice and wait for it.
+    /// Used for the remainder of a reply when on-device synthesis fails
+    /// part-way through.
+    func playTextAndWait(_ text: String) async {
+        _ = await playAndWait(BridgeResponse(
+            replyText: text, audioBase64: nil, isMock: false))
+    }
+
+    /// Play mono float samples (Irodori synthesis output, 48 kHz) and
+    /// wait for completion. Returns false when playback could not start
+    /// or was interrupted by stop().
+    func playFloatSamplesAndWait(_ samples: [Float], sampleRate: Double) async -> Bool {
+        stop()
+        generation += 1
+        let gen = generation
+        activatePlaybackSession()
+        guard playFloatSamples(samples, sampleRate: sampleRate, generation: gen) else {
+            return false
+        }
+        armWatchdog(generation: gen, after: Double(samples.count) / sampleRate + 5)
+        return await withCheckedContinuation { continuation in
+            playbackContinuation = continuation
+        }
+    }
+
+    private func resumeContinuation(_ value: Bool) {
+        let continuation = playbackContinuation
+        playbackContinuation = nil
+        continuation?.resume(returning: value)
     }
 
     private func armWatchdog(generation gen: Int, after seconds: Double) {
         watchdog?.cancel()
         let item = DispatchWorkItem { [weak self] in
             guard let self, self.generation == gen else { return }
-            self.finish()
+            self.finish(generation: gen)
         }
         watchdog = item
         DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: item)
@@ -114,10 +171,14 @@ final class ReplyPlayer: NSObject {
         watchdog = nil
         currentUtterance = nil
         onFinished = nil
+        resumeContinuation(false)
         if synthesizer.isSpeaking {
             synthesizer.stopSpeaking(at: .immediate)
         }
-        stopKeepAlive()
+        // Keep-alive is NOT stopped here: sentence-by-sentence playback
+        // has silent synthesis gaps between sentences, and dropping the
+        // keep-alive would let iOS suspend the app mid-reply while the
+        // phone is asleep. Callers stop it explicitly at turn end/reset.
         teardownPlaybackEngine()
     }
 
@@ -168,7 +229,45 @@ final class ReplyPlayer: NSObject {
         playbackNode = node
         node.scheduleBuffer(buffer) { [weak self] in
             guard let self, self.generation == gen else { return }
-            self.finish()
+            self.finish(generation: gen)
+        }
+        node.play()
+        return true
+    }
+
+    private func playFloatSamples(
+        _ samples: [Float], sampleRate: Double, generation gen: Int
+    ) -> Bool {
+        guard !samples.isEmpty,
+              let format = AVAudioFormat(commonFormat: .pcmFormatFloat32,
+                                         sampleRate: sampleRate,
+                                         channels: 1,
+                                         interleaved: false),
+              let buffer = AVAudioPCMBuffer(
+                pcmFormat: format,
+                frameCapacity: AVAudioFrameCount(samples.count))
+        else { return false }
+        buffer.frameLength = AVAudioFrameCount(samples.count)
+        guard let channel = buffer.floatChannelData?[0] else { return false }
+        samples.withUnsafeBufferPointer { source in
+            if let base = source.baseAddress {
+                channel.update(from: base, count: samples.count)
+            }
+        }
+        let engine = AVAudioEngine()
+        let node = AVAudioPlayerNode()
+        engine.attach(node)
+        engine.connect(node, to: engine.mainMixerNode, format: format)
+        do {
+            try engine.start()
+        } catch {
+            return false
+        }
+        playbackEngine = engine
+        playbackNode = node
+        node.scheduleBuffer(buffer) { [weak self] in
+            guard let self, self.generation == gen else { return }
+            self.finish(generation: gen)
         }
         node.play()
         return true
@@ -191,21 +290,29 @@ final class ReplyPlayer: NSObject {
         }
     }
 
-    private func finish() {
+    private func finish(generation gen: Int? = nil) {
         // Buffer completion handlers and synthesizer delegate callbacks
         // arrive on background queues; do all state changes on the main
         // queue so engine teardown never runs inside a render callback.
+        // The generation is re-checked on the main queue so a delayed
+        // finish cannot tear down a newer playback that started meanwhile.
         if !Thread.isMainThread {
-            DispatchQueue.main.async { [weak self] in self?.finish() }
+            DispatchQueue.main.async { [weak self] in self?.finish(generation: gen) }
             return
+        }
+        if let gen, gen != generation { return }
+        // Clear first so the didCancel delegate callback cannot re-enter.
+        currentUtterance = nil
+        if synthesizer.isSpeaking {
+            synthesizer.stopSpeaking(at: .immediate)
         }
         watchdog?.cancel()
         watchdog = nil
-        currentUtterance = nil
         let callback = onFinished
         onFinished = nil
         teardownPlaybackEngine()
         callback?()
+        resumeContinuation(true)
     }
 
     // MARK: - Background keep-alive

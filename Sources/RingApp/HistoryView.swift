@@ -39,6 +39,9 @@ private struct TurnRow: View {
                 Spacer()
                 if turn.usedMock {
                     badge("モック応答", color: .gray)
+                } else if let route = turn.voiceRoute.flatMap(PlaybackKind.init(rawValue:)) {
+                    badge(route.historyLabel,
+                          color: route == .iosTTS ? .blue : .orange)
                 } else if turn.usedJarvisAudio {
                     badge("ジャービス音声", color: .orange)
                 } else {

@@ -1,7 +1,8 @@
 import SwiftUI
 
-/// Settings: bridge endpoint and an explanation of the voice route.
+/// Settings: bridge endpoint, on-device voice model, and the voice route.
 struct SettingsView: View {
+    @EnvironmentObject private var state: AppState
     @AppStorage(BridgeClient.urlDefaultsKey)
     private var bridgeURL: String = Config.defaultBridgeURLString
 
@@ -19,26 +20,118 @@ struct SettingsView: View {
                 } header: {
                     Text("ブリッジ（K70）")
                 } footer: {
-                    Text("自宅サーバーK70のブリッジのアドレスです。自宅ではLAN（192.168.11.100）、外出先ではTailscale（100.100.226.11）に書き換えてください。ブリッジはまだ構築中のため、接続できない間はモック応答になります。")
+                    Text("自宅サーバーK70のブリッジのアドレスです。自宅ではLAN（192.168.11.100）、外出先ではTailscale（100.100.226.11）に書き換えてください。")
                 }
 
+                IrodoriSettingsSection(voice: state.voice)
+
                 Section {
-                    LabeledContent("優先", value: "ジャービス声（K70経由）")
+                    LabeledContent("優先", value: "端末内ジャービス声（Irodori）")
+                    LabeledContent("次点", value: "ジャービス声（K70経由）")
                     LabeledContent("不通時", value: "iOS標準TTSにフォールバック")
                 } header: {
                     Text("返信の声")
                 } footer: {
-                    Text("ブリッジが返した音声（K70のtts-effectプロキシで合成したジャービス声）を優先して再生します。音声が無い場合は、この端末の標準音声で返信テキストを読み上げます。")
+                    Text("モデルをダウンロードすると、返信はこの端末の中で合成して読み上げます。合成できない場合は、ブリッジが返した音声（K70のtts-effect）、それも無ければ端末の標準音声で読み上げます。")
                 }
 
                 Section {
                     LabeledContent("文字起こし", value: "iOS標準（Speech・日本語）")
-                    LabeledContent("入力", value: "iPhoneマイク（指輪は将来BLEで接続）")
+                    LabeledContent("入力", value: "iPhoneマイク / 指輪マイク（BLE）")
                 } header: {
                     Text("このアプリについて")
                 }
             }
             .navigationTitle("設定")
+            .onAppear { state.voice.refresh() }
+        }
+    }
+}
+
+/// On-device voice (Irodori TTS v5) model management and toggles.
+private struct IrodoriSettingsSection: View {
+    @EnvironmentObject private var state: AppState
+    @ObservedObject var voice: IrodoriVoice
+    @AppStorage(IrodoriVoice.enabledDefaultsKey) private var enabled = true
+    @AppStorage(IrodoriVoice.chorusDefaultsKey) private var chorus = true
+    @State private var confirmingDelete = false
+
+    var body: some View {
+        Section {
+            Toggle("端末内ジャービス声を使う", isOn: $enabled)
+            Toggle("コーラスエフェクト", isOn: $chorus)
+
+            if voice.downloading {
+                VStack(alignment: .leading, spacing: 8) {
+                    if let fraction = voice.downloadFraction {
+                        ProgressView(value: fraction) {
+                            Text("モデルをダウンロード中…")
+                        } currentValueLabel: {
+                            Text(voice.downloadBytesText ?? "")
+                                .monospacedDigit()
+                        }
+                    } else {
+                        ProgressView("配布情報を確認中…")
+                    }
+                    Button("中止") { voice.cancelDownload() }
+                        .buttonStyle(.borderless)
+                }
+                .padding(.vertical, 4)
+            } else if voice.installed {
+                LabeledContent(
+                    "モデル",
+                    value: "ダウンロード済み（\(IrodoriVoice.formatBytes(voice.installedBytes))）")
+                Button("声をテスト") { state.testIrodoriVoice() }
+                    .disabled(state.phase != .idle || !enabled)
+                Button(role: .destructive) {
+                    confirmingDelete = true
+                } label: {
+                    Label("モデルを削除", systemImage: "trash")
+                }
+            } else {
+                Button {
+                    voice.downloadModel()
+                } label: {
+                    Label(
+                        voice.partialBytes > 0
+                            ? "モデルのダウンロードを再開"
+                            : "モデルをダウンロード（約1.46GB）",
+                        systemImage: "arrow.down.circle")
+                }
+                LabeledContent(
+                    "端末の空き容量",
+                    value: IrodoriVoice.formatBytes(voice.freeBytes))
+                if voice.partialBytes > 0 {
+                    Button(role: .destructive) {
+                        voice.discardPartial()
+                    } label: {
+                        Label(
+                            "一時ファイルを削除（\(IrodoriVoice.formatBytes(voice.partialBytes))）",
+                            systemImage: "trash")
+                    }
+                }
+            }
+
+            if let message = voice.message {
+                Text(message)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+        } header: {
+            Text("端末内ジャービス声（Irodori）")
+        } footer: {
+            Text("モデルはHugging Faceから取得し、この端末内だけに保存します（Wi-Fi推奨、ダウンロード中はアプリを開いたままにしてください）。参照音声は同梱済みです。モデルが無い間はK70経由の声で読み上げます。音声合成: Irodori TTS v5（Corvelis/irodori-tts-coreml、Apache-2.0）。")
+        }
+        .confirmationDialog(
+            "モデルを削除しますか？", isPresented: $confirmingDelete,
+            titleVisibility: .visible
+        ) {
+            Button("削除", role: .destructive) { voice.deleteModel() }
+        } message: {
+            Text("約1.46GBのモデルを端末から削除します。返信はK70経由の声に戻ります。")
+        }
+        .onChange(of: enabled) { _, newValue in
+            if newValue { voice.preload() }
         }
     }
 }

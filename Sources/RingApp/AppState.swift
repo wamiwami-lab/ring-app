@@ -11,7 +11,10 @@ struct Turn: Codable, Identifiable {
     /// The bridge was unreachable, so the reply is the built-in mock.
     let usedMock: Bool
     /// Playback route: true = JARVIS PCM from the bridge, false = iOS TTS.
+    /// Kept for history recorded before the on-device route existed.
     let usedJarvisAudio: Bool
+    /// PlaybackKind raw value; nil for turns recorded before this field.
+    let voiceRoute: String?
 }
 
 /// Pipeline phase for the main screen's status display.
@@ -45,6 +48,12 @@ final class AppState: ObservableObject {
     private let transcriber = SpeechTranscriber()
     private let bridge = BridgeClient()
     private let player = ReplyPlayer()
+    /// On-device Irodori voice (preferred route when the model is
+    /// downloaded). Exposed for the Settings screen.
+    let voice = IrodoriVoice()
+    /// Identifies the current reply playback so resetToIdle() can abort
+    /// the sentence loop instead of speaking the rest of the reply.
+    private var playbackToken: UUID?
 
     private static let turnsDefaultsKey = "turns.v1"
 
@@ -75,6 +84,12 @@ final class AppState: ObservableObject {
             }
         }
         ringState = ring.state
+        // Warm the on-device voice so the first reply does not pay the
+        // Core ML first-load cost. Foreground launches only: a BLE wake
+        // while asleep should not compete with recording/transcription.
+        if UIApplication.shared.applicationState == .active {
+            voice.preload()
+        }
         NotificationCenter.default.addObserver(
             forName: UIApplication.willEnterForegroundNotification,
             object: nil,
@@ -159,6 +174,9 @@ final class AppState: ObservableObject {
                 }
                 pendingTurnId = turnId
                 pendingUserText = text
+                // The bridge takes about two minutes; use the wait to
+                // warm the on-device voice for the reply.
+                voice.preload()
                 // Keep the app alive in the background so polling
                 // continues and the reply can play even if the user
                 // switches apps while waiting.
@@ -205,29 +223,99 @@ final class AppState: ObservableObject {
     }
 
     /// Play a finished response and record it in the history.
+    ///
+    /// Voice routes, in order: on-device Irodori synthesis (sentence by
+    /// sentence, chorus applied), bridge PCM from K70, iOS standard TTS.
+    /// If on-device synthesis fails before anything was spoken, the whole
+    /// reply falls through to the next route; if it fails part-way, only
+    /// the unspoken remainder is read by the iOS voice.
     private func finishTurn(userText: String, response: BridgeResponse) {
         phase = .playing
-        let kind = player.play(response) { [weak self] in
-            Task { @MainActor [weak self] in
-                guard let self, self.phase == .playing else { return }
+        let token = UUID()
+        playbackToken = token
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let kind = await self.speak(response, token: token)
+            let stopped = self.playbackToken != token
+            if !stopped { self.playbackToken = nil }
+            let turn = Turn(
+                id: UUID(),
+                date: Date(),
+                userText: userText,
+                replyText: response.replyText,
+                usedMock: response.isMock,
+                usedJarvisAudio: kind != .iosTTS,
+                voiceRoute: kind.rawValue
+            )
+            self.turns.insert(turn, at: 0)
+            self.saveTurns()
+            if !stopped, self.phase == .playing {
                 self.phase = .idle
+                self.player.stopKeepAlive()
             }
         }
-        let turn = Turn(
-            id: UUID(),
-            date: Date(),
-            userText: userText,
-            replyText: response.replyText,
-            usedMock: response.isMock,
-            usedJarvisAudio: kind == .jarvisPCM
-        )
-        turns.insert(turn, at: 0)
-        saveTurns()
+    }
+
+    private func speak(_ response: BridgeResponse, token: UUID) async -> PlaybackKind {
+        if voice.available {
+            let sentences = IrodoriVoice.sentences(from: response.replyText)
+            var spoken = 0
+            for sentence in sentences {
+                guard playbackToken == token else { return .irodori }
+                do {
+                    var samples = try await voice.synthesize(sentence)
+                    if voice.chorusEnabled {
+                        // Chorus is a per-sample loop; keep it off the
+                        // main thread (-Onone build).
+                        samples = await Task.detached(priority: .userInitiated) {
+                            ChorusEffect.processed(samples, sampleRate: 48_000)
+                        }.value
+                    }
+                    guard playbackToken == token else { return .irodori }
+                    let played = await player.playFloatSamplesAndWait(
+                        samples, sampleRate: 48_000)
+                    guard played else {
+                        // Interrupted (stop button) or playback failure.
+                        if playbackToken != token { return .irodori }
+                        break
+                    }
+                    spoken += 1
+                } catch {
+                    break
+                }
+            }
+            if spoken == sentences.count, !sentences.isEmpty {
+                return .irodori
+            }
+            if spoken > 0 {
+                let remainder = sentences[spoken...].joined()
+                if playbackToken == token {
+                    await player.playTextAndWait(remainder)
+                }
+                return .irodori
+            }
+            // Nothing spoken yet: fall through to bridge PCM / iOS TTS.
+        }
+        guard playbackToken == token else { return .iosTTS }
+        return await player.playAndWait(response)
+    }
+
+    /// Settings test: speak a sample sentence with the on-device voice.
+    func testIrodoriVoice() {
+        guard phase == .idle, voice.available else { return }
+        finishTurn(
+            userText: "（音声テスト）",
+            response: BridgeResponse(
+                replyText: "おはようございます。システムは正常に稼働しています。"
+                    + "端末内ジャービス声のテストです。",
+                audioBase64: nil, isMock: false))
     }
 
     /// Dismiss an error banner / stop any ongoing playback.
     func resetToIdle() {
+        playbackToken = nil
         player.stop()
+        player.stopKeepAlive()
         pendingTurnId = nil
         pendingUserText = nil
         phase = .idle
