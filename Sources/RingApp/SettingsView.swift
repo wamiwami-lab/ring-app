@@ -34,7 +34,7 @@ struct SettingsView: View {
                 } header: {
                     Text("文字起こし")
                 } footer: {
-                    Text("KanariaはK70上の音声認識で、駅などの騒音下でもiOS標準より聞き取れます。自動ではKanariaを先に試し、届かない・聞き取れないときにiOS標準へ切り替えます。録音音声はブリッジ経由でK70へ送られます（保存はされません）。")
+                    Text("KanariaはK70上の音声認識で、駅などの騒音下でもiOS標準より聞き取れます。自動ではiOS標準とKanariaを並行に走らせ、先に聞き取れた方を使います（静かな場所ではiOS標準が速く、騒音下ではKanariaが拾います）。録音音声はブリッジ経由でK70へ送られます（保存はされません）。")
                 }
 
                 IrodoriSettingsSection(voice: state.voice)
