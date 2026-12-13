@@ -47,9 +47,21 @@ final class MicrophoneInput: AudioInputSource {
     func startRecording() throws {
         let session = AVAudioSession.sharedInstance()
         // playAndRecord so the reply can be played back through the same
-        // session (earphones when connected, otherwise the receiver).
-        try session.setCategory(.playAndRecord, mode: .spokenAudio, options: [])
+        // session. .voiceChat mode turns on the system's echo
+        // cancellation / noise suppression / automatic gain, which is
+        // what keeps speech intelligible in station noise; .spokenAudio
+        // left the raw noisy signal for the recognizer to choke on.
+        // allowBluetooth lets earphone mics be used when connected.
+        try session.setCategory(
+            .playAndRecord, mode: .voiceChat,
+            options: [.allowBluetooth, .defaultToSpeaker])
         try session.setActive(true, options: [])
+        // Prefer the front/bottom mic array input when available; the
+        // default route can pick a far-field input in noise.
+        if let inputs = session.availableInputs,
+           let builtIn = inputs.first(where: { $0.portType == .builtInMic }) {
+            try? session.setPreferredInput(builtIn)
+        }
 
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("ring-\(UUID().uuidString).wav")
