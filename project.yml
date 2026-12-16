@@ -47,6 +47,13 @@ targets:
     dependencies:
       - package: IrodoriTTS
         product: IrodoriTTSV5
+      # System frameworks the Rust staticlib (libhaas_ffi.a) may
+      # reference through std. Linking them explicitly is harmless
+      # when unused and avoids undefined-symbol failures at CI link
+      # time, which cannot be tested on the Linux dev VM.
+      - framework: Security.framework
+      - framework: CoreFoundation.framework
+      - framework: SystemConfiguration.framework
     info:
       path: Sources/RingApp/Info.plist
       properties:
@@ -90,3 +97,22 @@ targets:
         SWIFT_VERSION: "5.9"
         TARGETED_DEVICE_FAMILY: "1"
         CODE_SIGN_STYLE: Manual
+        # Haas-ja on-device transcription: Rust/haas-ffi builds
+        # libhaas_ffi.a (aarch64-apple-ios) in CI and places it in
+        # Rust/lib/ before xcodebuild (see Rust/CI-UPDATE.md). The
+        # .a is not in the repository, so a local Xcode build must
+        # build it first or linking fails. Swift sees the C API as
+        # module HaasFFI via the module map.
+        HEADER_SEARCH_PATHS:
+          - $(inherited)
+          - $(SRCROOT)/Rust/haas-ffi/include
+        LIBRARY_SEARCH_PATHS:
+          - $(inherited)
+          - $(SRCROOT)/Rust/lib
+        OTHER_LDFLAGS:
+          - $(inherited)
+          - -lhaas_ffi
+        OTHER_SWIFT_FLAGS:
+          - $(inherited)
+          - -Xcc
+          - -fmodule-map-file=$(SRCROOT)/Rust/haas-ffi/include/module.modulemap
