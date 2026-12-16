@@ -34,8 +34,10 @@ struct SettingsView: View {
                 } header: {
                     Text("文字起こし")
                 } footer: {
-                    Text("KanariaはK70上の音声認識で、駅などの騒音下でもiOS標準より聞き取れます。自動ではiOS標準とKanariaを並行に走らせ、先に聞き取れた方を使います（静かな場所ではiOS標準が速く、騒音下ではKanariaが拾います）。録音音声はブリッジ経由でK70へ送られます（保存はされません）。")
+                    Text("KanariaはK70上の音声認識で、駅などの騒音下でもiOS標準より聞き取れます。自動ではiOS標準とKanariaを並行に走らせ、先に聞き取れた方を使います（静かな場所ではiOS標準が速く、騒音下ではKanariaが拾います）。どちらも聞き取れなかったときは、モデル取得済みなら端末内のHaasで聞き直します（K70に届かないときの保険です）。録音音声はブリッジ経由でK70へ送られます（保存はされません）。Haasのみの経路では音声は端末外へ送られません。")
                 }
+
+                HaasSettingsSection(haas: state.haas)
 
                 IrodoriSettingsSection(voice: state.voice)
 
@@ -50,14 +52,14 @@ struct SettingsView: View {
                 }
 
                 Section {
-                    LabeledContent("文字起こし", value: "Kanaria（K70）/ iOS標準")
+                    LabeledContent("文字起こし", value: "Kanaria（K70）/ iOS標準 / Haas（端末内）")
                     LabeledContent("入力", value: "iPhoneマイク / 指輪マイク（BLE）")
                 } header: {
                     Text("このアプリについて")
                 }
             }
             .navigationTitle("設定")
-            .onAppear { state.voice.refresh() }
+            .onAppear { state.voice.refresh(); state.haas.refresh() }
         }
     }
 }
@@ -153,6 +155,75 @@ private struct IrodoriSettingsSection: View {
         }
         .onChange(of: enabled) { _, newValue in
             if newValue { voice.preload() }
+        }
+    }
+}
+
+/// On-device transcription (Haas-ja) model management and toggle.
+private struct HaasSettingsSection: View {
+    @ObservedObject var haas: HaasTranscriber
+    @AppStorage(HaasTranscriber.enabledDefaultsKey) private var enabled = true
+    @State private var confirmingDelete = false
+
+    var body: some View {
+        Section {
+            Toggle("端末内文字起こし（Haas）を使う", isOn: $enabled)
+
+            if haas.downloading {
+                VStack(alignment: .leading, spacing: 8) {
+                    if let fraction = haas.downloadFraction {
+                        ProgressView(value: fraction) {
+                            Text("モデルをダウンロード中…")
+                        } currentValueLabel: {
+                            Text(haas.downloadBytesText ?? "")
+                                .monospacedDigit()
+                        }
+                    } else {
+                        ProgressView("ダウンロードを開始中…")
+                    }
+                    Button("中止") { haas.cancelDownload() }
+                        .buttonStyle(.borderless)
+                }
+                .padding(.vertical, 4)
+            } else if haas.installed {
+                LabeledContent(
+                    "モデル",
+                    value: "ダウンロード済み（\(HaasTranscriber.formatBytes(HaasTranscriber.expectedBytes))）")
+                Button(role: .destructive) {
+                    confirmingDelete = true
+                } label: {
+                    Label("モデルを削除", systemImage: "trash")
+                }
+            } else {
+                Button {
+                    haas.downloadModel()
+                } label: {
+                    Label(
+                        "モデルをダウンロード（約167MB）",
+                        systemImage: "arrow.down.circle")
+                }
+                LabeledContent(
+                    "端末の空き容量",
+                    value: HaasTranscriber.formatBytes(haas.freeBytes))
+            }
+
+            if let message = haas.message {
+                Text(message)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+        } header: {
+            Text("端末内文字起こし（Haas）")
+        } footer: {
+            Text("モデルはHugging Faceから取得し、SHA-256で検証してこの端末内だけに保存します。自動経路では、iOS標準とKanariaのどちらも聞き取れなかったときに端末内で聞き直します（オフライン保険）。文字起こし: Haas-ja（Third Intelligence原版の三値版、Studio Yebisu、Apache-2.0）。推論エンジン: Haas-Voiceのhaas-core（Apache-2.0）。")
+        }
+        .confirmationDialog(
+            "モデルを削除しますか？", isPresented: $confirmingDelete,
+            titleVisibility: .visible
+        ) {
+            Button("削除", role: .destructive) { haas.deleteModel() }
+        } message: {
+            Text("約167MBのモデルを端末から削除します。文字起こしはiOS標準とKanariaのみに戻ります。")
         }
     }
 }
