@@ -124,6 +124,32 @@ public enum IrodoriV5ModelVariant: String, CaseIterable, Codable, Sendable {
     public var localFolder: String { self == .int8 ? "Models-INT8" : "Models" }
 }
 
+/// DiT sampling schedule. MeanFlow is the shipped 4-step model; the PDD
+/// variants are DeNA's distilled DiT (2 or 4 steps, cosine times, guidance
+/// distilled into the weights) supplied through component overrides whose
+/// step tables and per-step out_proj heads match the schedule.
+public enum IrodoriV5Sampler: String, CaseIterable, Codable, Sendable {
+    case meanFlow, pdd2, pdd4
+
+    public var steps: Int { self == .pdd2 ? 2 : 4 }
+
+    /// Latent update per step: latent += delta * velocity.
+    var deltas: [Float] {
+        switch self {
+        case .meanFlow:
+            return [Float](repeating: -0.25, count: 4)
+        case .pdd2, .pdd4:
+            let steps = self.steps
+            var times: [Float] = (0...steps).map {
+                Float(cos(Double($0) * Double.pi / (2 * Double(steps))))
+            }
+            times[0] = 1
+            times[steps] = 0
+            return (0..<steps).map { times[$0 + 1] - times[$0] }
+        }
+    }
+}
+
 public enum IrodoriV5ModelBundle {
     public static func variant(at directory: URL) throws -> IrodoriV5ModelVariant {
         try TrialModelManifest.load(from: directory).weightFormat ?? .fp16

@@ -1,3 +1,4 @@
+import IrodoriTTSV5
 import SwiftUI
 
 /// Settings: bridge endpoint, on-device voice model, and the voice route.
@@ -78,6 +79,42 @@ private struct IrodoriSettingsSection: View {
         Section {
             Toggle("端末内ジャービス声を使う", isOn: $enabled)
             Toggle("コーラスエフェクト", isOn: $chorus)
+            Picker("合成モデル", selection: Binding(
+                get: { voice.sampler },
+                set: { voice.setSampler($0) }
+            )) {
+                Text("MeanFlow（4ステップ）").tag(IrodoriV5Sampler.meanFlow)
+                Text("PDD 2ステップ（蒸留）").tag(IrodoriV5Sampler.pdd2)
+                    .disabled(voice.pddInstalled[.pdd2] != true)
+                Text("PDD 4ステップ（蒸留）").tag(IrodoriV5Sampler.pdd4)
+                    .disabled(voice.pddInstalled[.pdd4] != true)
+            }
+            if voice.installed {
+                ForEach([IrodoriV5Sampler.pdd2, .pdd4], id: \.self) { sampler in
+                    if voice.pddDownloading == sampler {
+                        ProgressView(value: voice.pddFraction ?? 0) {
+                            Text("PDDパックをダウンロード中…")
+                        }
+                    } else if voice.pddInstalled[sampler] == true {
+                        Button(role: .destructive) {
+                            voice.deletePddPack(sampler)
+                        } label: {
+                            Label(
+                                "\(sampler == .pdd2 ? "PDD 2ステップ" : "PDD 4ステップ")パックを削除",
+                                systemImage: "trash")
+                        }
+                    } else {
+                        Button {
+                            voice.downloadPddPack(sampler)
+                        } label: {
+                            Label(
+                                "\(sampler == .pdd2 ? "PDD 2ステップ" : "PDD 4ステップ")パックを取得（約256MB）",
+                                systemImage: "arrow.down.circle")
+                        }
+                        .disabled(voice.pddDownloading != nil)
+                    }
+                }
+            }
             Stepper(value: $speed, in: 0.8...1.6, step: 0.05) {
                 LabeledContent(
                     "再生速度",

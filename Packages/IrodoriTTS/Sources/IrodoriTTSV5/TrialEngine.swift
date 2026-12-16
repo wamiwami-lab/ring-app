@@ -29,14 +29,14 @@ private final class TrialSession {
     var styleCache: (String, TrialCondition)?
     var referenceCache: (ReferenceFile, TrialCondition)?
 
-    init(modelDirectory: URL, componentOverrides: URL?, conversation: Bool, useWideDecoder: Bool) throws {
+    init(modelDirectory: URL, componentOverrides: URL?, conversation: Bool, useWideDecoder: Bool, sampler: IrodoriV5Sampler = .meanFlow) throws {
         // Defer DiT loading until the requested frame and token counts are known.
         models = try TrialModels(root: modelDirectory, componentOverrides: componentOverrides,
                                  useCompactPlans: useWideDecoder)
         decoder = TrialDecoder(models: models, conversation: conversation, useWideDecoder: useWideDecoder)
         tokenizer = try V5PlainTextTokenizer(url: modelDirectory.appendingPathComponent("tokenizer.json"))
         textEmbeddings = try TrialEmbeddings(url: modelDirectory.appendingPathComponent("text-embeddings.f2"))
-        dit = try TrialDiT(models: models)
+        dit = try TrialDiT(models: models, sampler: sampler)
         lengthPredictor = try TrialDuration(url: modelDirectory.appendingPathComponent("duration-weights.f32"))
     }
 
@@ -170,6 +170,7 @@ public actor IrodoriV5Engine {
     public let modelDirectory: URL
     private let library: IrodoriV5ReferenceLibrary?
     private let componentOverrides: URL?
+    private let sampler: IrodoriV5Sampler
     private let conversation: Bool
     private let useWideDecoder: Bool
     private var session: TrialSession?
@@ -181,14 +182,27 @@ public actor IrodoriV5Engine {
         self.modelDirectory = modelDirectory
         self.library = referenceLibrary
         self.componentOverrides = nil
+        self.sampler = .meanFlow
         self.conversation = false
         self.useWideDecoder = useWideDecoder
+    }
+
+    /// Engine with a distilled DiT supplied as component overrides
+    /// (per-step DiT packages plus step-tables.f2 in the override folder).
+    public init(modelDirectory: URL, componentOverrides: URL, sampler: IrodoriV5Sampler) {
+        self.modelDirectory = modelDirectory
+        self.library = nil
+        self.componentOverrides = componentOverrides
+        self.sampler = sampler
+        self.conversation = false
+        self.useWideDecoder = false
     }
 
     init(modelDirectory: URL, componentOverrides: URL?, conversation: Bool = false) {
         self.modelDirectory = modelDirectory
         self.library = nil
         self.componentOverrides = componentOverrides
+        self.sampler = .meanFlow
         self.conversation = conversation
         self.useWideDecoder = false
     }
@@ -196,7 +210,8 @@ public actor IrodoriV5Engine {
     private func getSession() throws -> TrialSession {
         if let session { return session }
         let loaded = try TrialSession(modelDirectory: modelDirectory, componentOverrides: componentOverrides,
-                                      conversation: conversation, useWideDecoder: useWideDecoder)
+                                      conversation: conversation, useWideDecoder: useWideDecoder,
+                                      sampler: sampler)
         session = loaded
         return loaded
     }

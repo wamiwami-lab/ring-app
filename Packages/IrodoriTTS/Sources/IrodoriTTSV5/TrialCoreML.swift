@@ -13,7 +13,7 @@ final class TrialModels {
 
     let root: URL
     let manifest: TrialModelManifest
-    private let componentOverrides: URL?
+    let componentOverrides: URL?
     // These INT8 graphs share the original weights. Keep only one active
     // specialization per base graph, within the original two-model DiT LRU.
     private var compactPlans = [TrialModelManifest.Function]()
@@ -65,7 +65,7 @@ final class TrialModels {
             }
         }
         #if os(iOS) && !targetEnvironment(macCatalyst)
-        if useCompactPlans, manifest.isINT8 {
+        if useCompactPlans, manifest.isINT8, componentOverrides == nil {
             for (frames, context) in [(64, 96), (128, 32)] {
                 let name = "dit-f\(frames)k\(context)"
                 let directory = root.appendingPathComponent(name + ".mlmodelc")
@@ -149,7 +149,7 @@ final class TrialModels {
     }
 
     @available(iOS 18.0, *)
-    func selectDiT(frames: Int, context: Int, preparing: Bool) throws -> (TrialModelManifest.Function, MLModel) {
+    func selectDiT(frames: Int, context: Int, preparing: Bool, step: Int = 0) throws -> (TrialModelManifest.Function, MLModel) {
         guard let base = manifest.ditFunctions.first(where: { $0.frames >= frames && $0.context >= context }) else {
             throw IrodoriV5Error.input("文章を短くするか、参照音声を30秒以内にしてください。")
         }
@@ -176,6 +176,16 @@ final class TrialModels {
                 }
             }
             useBasePlan = true
+        }
+        // PDD overrides carry one DiT package per step (the out_proj head
+        // differs); step 0 keeps the plain name.
+        if step > 0, let overrides = componentOverrides {
+            let stepped = TrialModelManifest.Function(
+                frames: base.frames, context: base.context, name: "\(base.name)-s\(step)")
+            if FileManager.default.fileExists(
+                atPath: overrides.appendingPathComponent(stepped.name + ".mlmodelc").path) {
+                return (stepped, try ditModel(stepped))
+            }
         }
         return (base, try ditModel(base))
     }
@@ -215,7 +225,7 @@ final class TrialModels {
         }
         if let slot {
             // Keep the common short and normal shapes ready without retaining every specialization.
-            let limit = (slot == "decoder1" || slot == "decoder2") ? 3 : 2
+            let limit = slot == "dit" ? 6 : (slot == "decoder1" || slot == "decoder2") ? 3 : 2
             if entries.count >= limit { entries.removeFirst() }
             cached[slot] = entries
         }

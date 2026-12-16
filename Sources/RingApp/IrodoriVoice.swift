@@ -19,6 +19,7 @@ final class IrodoriVoice: ObservableObject {
     static let enabledDefaultsKey = "irodoriEnabled"
     static let chorusDefaultsKey = "irodoriChorusEnabled"
     static let speedDefaultsKey = "irodoriPlaybackSpeed"
+    static let samplerDefaultsKey = "irodoriSampler"
     /// Default playback speed (user decision 2026-12-13: the cloned
     /// voice speaks slightly slowly, so play it back at 1.2x).
     static let defaultSpeed = 1.2
@@ -36,6 +37,9 @@ final class IrodoriVoice: ObservableObject {
     @Published private(set) var freeBytes: UInt64?
     @Published private(set) var message: String?
     @Published private(set) var warmed = false
+    @Published private(set) var pddInstalled: [IrodoriV5Sampler: Bool] = [:]
+    @Published private(set) var pddDownloading: IrodoriV5Sampler?
+    @Published private(set) var pddFraction: Double?
 
     private let store: IrodoriV5ModelStore
     private var engine: IrodoriV5Engine?
@@ -55,6 +59,12 @@ final class IrodoriVoice: ObservableObject {
         let stored = UserDefaults.standard.object(
             forKey: Self.speedDefaultsKey) as? Double
         return Float(min(1.6, max(0.8, stored ?? Self.defaultSpeed)))
+    }
+
+    /// Selected DiT sampler (MeanFlow shipped model or a PDD pack).
+    var sampler: IrodoriV5Sampler {
+        let raw = UserDefaults.standard.string(forKey: Self.samplerDefaultsKey)
+        return IrodoriV5Sampler(rawValue: raw ?? "") ?? .meanFlow
     }
 
     /// True when the on-device route can be attempted right now.
@@ -79,6 +89,8 @@ final class IrodoriVoice: ObservableObject {
     }
 
     func refresh() {
+        pddInstalled = [.pdd2: PddPack.isInstalled(.pdd2),
+                        .pdd4: PddPack.isInstalled(.pdd4)]
         let copy = store.installed(.int8)
         installed = copy != nil
         partialBytes = store.partialBytes(for: .int8)
@@ -174,6 +186,62 @@ final class IrodoriVoice: ObservableObject {
         }
     }
 
+    // MARK: - PDD distilled packs
+
+    func setSampler(_ sampler: IrodoriV5Sampler) {
+        UserDefaults.standard.set(sampler.rawValue, forKey: Self.samplerDefaultsKey)
+        Task { [weak self] in
+            guard let self else { return }
+            await self.engine?.unload()
+            self.engine = nil
+            self.warmed = false
+            self.preload()
+        }
+    }
+
+    func downloadPddPack(_ sampler: IrodoriV5Sampler) {
+        guard pddDownloading == nil, let copy = store.installed(.int8) else {
+            message = "先に通常モデルをダウンロードしてください。"
+            return
+        }
+        pddDownloading = sampler
+        pddFraction = nil
+        message = nil
+        Task { [weak self] in
+            guard let self else { return }
+            defer {
+                self.pddDownloading = nil
+                self.pddFraction = nil
+                self.refresh()
+            }
+            do {
+                try await PddPack.install(sampler, mfBundle: copy.directory) { [weak self] fraction in
+                    Task { @MainActor [weak self] in self?.pddFraction = fraction }
+                }
+                self.message = "PDDパックを取得しました。モデル選択で切り替えられます。"
+            } catch {
+                self.message = error.localizedDescription
+            }
+        }
+    }
+
+    func deletePddPack(_ sampler: IrodoriV5Sampler) {
+        Task { [weak self] in
+            guard let self else { return }
+            if self.sampler == sampler { self.setSampler(.meanFlow) }
+            await self.engine?.unload()
+            self.engine = nil
+            self.warmed = false
+            do {
+                try PddPack.remove(sampler)
+                self.message = "PDDパックを削除しました。"
+            } catch {
+                self.message = error.localizedDescription
+            }
+            self.refresh()
+        }
+    }
+
     static func formatBytes(_ value: UInt64?) -> String {
         guard let value else { return "計測中" }
         return ByteCountFormatter.string(
@@ -187,7 +255,16 @@ final class IrodoriVoice: ObservableObject {
         guard let copy = store.installed(.int8) else {
             throw IrodoriV5Error.input("モデルがダウンロードされていません。")
         }
-        let created = IrodoriV5Engine(modelDirectory: copy.directory)
+        let sampler = self.sampler
+        let created: IrodoriV5Engine
+        if sampler != .meanFlow, PddPack.isInstalled(sampler),
+           let override = PddPack.overrideDirectory(for: sampler) {
+            created = IrodoriV5Engine(
+                modelDirectory: copy.directory,
+                componentOverrides: override, sampler: sampler)
+        } else {
+            created = IrodoriV5Engine(modelDirectory: copy.directory)
+        }
         engine = created
         return created
     }

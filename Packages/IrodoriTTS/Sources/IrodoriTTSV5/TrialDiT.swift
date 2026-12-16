@@ -24,14 +24,20 @@ private struct TrialRandom {
 @available(iOS 18.0, *)
 final class TrialDiT {
     private let models: TrialModels
+    private let sampler: IrodoriV5Sampler
     private let stepTables: [MLMultiArray]
 
-    init(models: TrialModels) throws {
+    init(models: TrialModels, sampler: IrodoriV5Sampler = .meanFlow) throws {
         self.models = models
-        let data = try Data(contentsOf: models.root.appendingPathComponent("step-tables.f2"), options: .mappedIfSafe)
+        self.sampler = sampler
+        let overrideTables = models.componentOverrides?.appendingPathComponent("step-tables.f2")
+        let tablesURL = overrideTables.flatMap {
+            FileManager.default.fileExists(atPath: $0.path) ? $0 : nil
+        } ?? models.root.appendingPathComponent("step-tables.f2")
+        let data = try Data(contentsOf: tablesURL, options: .mappedIfSafe)
         let stepBytes = 12 * 7680 * MemoryLayout<Float16>.stride
-        guard data.count == 4 * stepBytes else { throw IrodoriV5Error.model("MeanFlow の時刻テーブルが無効です。") }
-        stepTables = try (0..<4).map { step in
+        guard data.count == sampler.steps * stepBytes else { throw IrodoriV5Error.model("時刻テーブルが無効です。") }
+        stepTables = try (0..<sampler.steps).map { step in
             let array = try trialArray([1, 12, 7680])
             data.withUnsafeBytes { source in
                 _ = memcpy(array.dataPointer, source.baseAddress! + step * stepBytes, stepBytes)
@@ -42,7 +48,7 @@ final class TrialDiT {
 
     func generate(frames: Int, seed: UInt32, conditions: [TrialCondition], preparing: Bool) throws -> [Float] {
         let contextTokens = conditions.reduce(0) { $0 + $1.tokens }
-        let (function, model) = try models.selectDiT(frames: frames, context: contextTokens, preparing: preparing)
+        let (function, _) = try models.selectDiT(frames: frames, context: contextTokens, preparing: preparing)
         let noise = try trialArray([1, function.frames, 32])
         let outputBacking = try trialArray([1, function.frames, 32])
         let options = MLPredictionOptions()
@@ -74,8 +80,10 @@ final class TrialDiT {
         }
         let input = noise.dataPointer.assumingMemoryBound(to: Float16.self)
         memset(input, 0, noise.count * 2)
-        for table in stepTables {
+        for (step, table) in stepTables.enumerated() {
             try Task.checkCancellation()
+            let (_, model) = try models.selectDiT(
+                frames: frames, context: contextTokens, preparing: preparing, step: step)
             for index in latent.indices { input[index] = Float16(latent[index]) }
             try autoreleasepool {
                 let features = try trialProvider(["noise": noise, "keys": keys, "values": values,
@@ -83,13 +91,13 @@ final class TrialDiT {
                 let output = try model.prediction(from: features, options: options)
                 let velocity = try trialOutput(output, name: "velocity")
                 guard velocity.dataType == .float16, velocity.count == function.frames * 32 else {
-                    throw IrodoriV5Error.model("MeanFlow の出力サイズが一致しません。")
+                    throw IrodoriV5Error.model("DiT の出力サイズが一致しません。")
                 }
                 let data = velocity.dataPointer.assumingMemoryBound(to: Float16.self)
                 let strides = velocity.strides.map(\.intValue)
                 for frame in 0..<frames {
                     for channel in 0..<32 {
-                        latent[frame * 32 + channel] -= Float(data[frame * strides[1] + channel * strides[2]]) * 0.25
+                        latent[frame * 32 + channel] += Float(data[frame * strides[1] + channel * strides[2]]) * sampler.deltas[step]
                     }
                 }
             }
