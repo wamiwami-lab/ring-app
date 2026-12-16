@@ -19,11 +19,16 @@ struct Turn: Codable, Identifiable {
 
 /// Transcription route. Kanaria (via the K70 bridge) is far more robust
 /// in noise than iOS Speech, which often detects no speech at all in a
-/// station; iOS Speech stays as the offline fallback.
+/// station. Haas (on-device, model downloaded in Settings) is the
+/// offline insurance: in the auto route it runs only when both racers
+/// heard nothing, because its blocking FFI call cannot be cancelled
+/// and as a race loser it would keep consuming CPU/memory after the
+/// winner returned.
 enum STTRoute: String, CaseIterable {
-    case auto       // both in parallel, first non-empty result wins
+    case auto       // iOS+Kanaria in parallel, Haas if both heard nothing
     case kanaria    // Kanaria only
-    case ios        // iOS Speech first, Kanaria on failure/empty
+    case ios        // iOS Speech first, then Kanaria, then Haas
+    case haas       // Haas (on-device) only
 
     static let defaultsKey = "sttRoute"
     static var current: STTRoute {
@@ -35,6 +40,7 @@ enum STTRoute: String, CaseIterable {
         case .auto: return "自動（並行）"
         case .kanaria: return "Kanariaのみ（K70）"
         case .ios: return "iOS標準優先"
+        case .haas: return "Haasのみ（端末内）"
         }
     }
 }
@@ -122,6 +128,9 @@ final class AppState: ObservableObject {
     /// On-device Irodori voice (preferred route when the model is
     /// downloaded). Exposed for the Settings screen.
     let voice = IrodoriVoice()
+    /// On-device Haas transcription (offline insurance when the model
+    /// is downloaded). Exposed for the Settings screen.
+    let haas = HaasTranscriber()
     /// Identifies the current reply playback so resetToIdle() can abort
     /// the sentence loop instead of speaking the rest of the reply.
     private var playbackToken: UUID?
@@ -180,9 +189,12 @@ final class AppState: ObservableObject {
     }
 
     /// Mic is always required. Speech authorization is only required
-    /// when the iOS recognizer may run; Kanaria-only works without it.
+    /// when the iOS recognizer may run; Kanaria-only and Haas-only
+    /// work without it.
     var permissionsOK: Bool {
-        micGranted && (speechGranted || STTRoute.current == .kanaria)
+        micGranted && (speechGranted
+            || STTRoute.current == .kanaria
+            || STTRoute.current == .haas)
     }
 
     // MARK: - PTT
@@ -263,11 +275,17 @@ final class AppState: ObservableObject {
         }
     }
 
-    /// Transcribe with the configured route. Auto runs both recognizers
-    /// in parallel and takes the first non-empty result: in quiet places
-    /// iOS Speech returns almost immediately, while in station noise it
-    /// hears nothing and the slower Kanaria result wins instead of
-    /// serializing the two waits. The loser is cancelled.
+    /// Transcribe with the configured route. Auto runs iOS Speech and
+    /// Kanaria in parallel and takes the first non-empty result: in
+    /// quiet places iOS Speech returns almost immediately, while in
+    /// station noise it hears nothing and the slower Kanaria result
+    /// wins instead of serializing the two waits. The loser is
+    /// cancelled. Only when both heard nothing does the on-device
+    /// Haas engine run, as offline insurance (K70 unreachable and iOS
+    /// Speech lost in noise); it is not a third racer because its
+    /// blocking call cannot be cancelled and would keep consuming
+    /// CPU/memory as a loser. Haas returns nil instantly when its
+    /// model is not downloaded, so the fallback is free until then.
     private func transcribe(fileURL: URL) async throws -> String {
         func viaKanaria() async -> String? {
             await bridge.transcribe(fileURL: fileURL)
@@ -277,14 +295,22 @@ final class AppState: ObservableObject {
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             return (text?.isEmpty ?? true) ? nil : text
         }
+        func viaHaas() async -> String? {
+            await haas.transcribe(fileURL: fileURL)
+        }
         switch STTRoute.current {
         case .auto:
-            return await Self.raceTranscribers(viaKanaria, viaIOS)
+            let raced = await Self.raceTranscribers(viaKanaria, viaIOS)
+            if !raced.isEmpty { return raced }
+            return await viaHaas() ?? ""
         case .kanaria:
             return await viaKanaria() ?? ""
         case .ios:
             if let text = await viaIOS() { return text }
-            return await viaKanaria() ?? ""
+            if let text = await viaKanaria() { return text }
+            return await viaHaas() ?? ""
+        case .haas:
+            return await viaHaas() ?? ""
         }
     }
 
