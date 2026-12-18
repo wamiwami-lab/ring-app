@@ -51,9 +51,18 @@ targets:
       # reference through std. Linking them explicitly is harmless
       # when unused and avoids undefined-symbol failures at CI link
       # time, which cannot be tested on the Linux dev VM.
+      # embed: false is required: these are SDK frameworks, not files
+      # in the project root. Without it XcodeGen adds them to the
+      # Embed Frameworks (Copy) phase and the build fails with
+      # "No such file or directory" for Security.framework etc.
+      # (CI failure 2026-12-17, exit 65 at the Copy step; compile and
+      # link, including -lhaas_ffi, had already passed.)
       - framework: Security.framework
+        embed: false
       - framework: CoreFoundation.framework
+        embed: false
       - framework: SystemConfiguration.framework
+        embed: false
     info:
       path: Sources/RingApp/Info.plist
       properties:
