@@ -254,7 +254,8 @@ final class AppState: ObservableObject {
                 }
                 lastTranscript = text
                 phase = .waitingBridge
-                guard let turnId = await bridge.startTurn(text: text) else {
+                guard let turnId = await bridge.startTurn(
+                    text: text, persona: voice.persona) else {
                     finishTurn(userText: text, response: BridgeClient.mock(for: text))
                     return
                 }
@@ -402,7 +403,7 @@ final class AppState: ObservableObject {
                 guard playbackToken == token else { return .irodori }
                 do {
                     var samples = try await voice.synthesize(sentence)
-                    if voice.chorusEnabled {
+                    if voice.chorusEffective {
                         // Chorus is a per-sample loop; keep it off the
                         // main thread (-Onone build).
                         samples = await Task.detached(priority: .userInitiated) {
