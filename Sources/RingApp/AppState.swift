@@ -461,7 +461,7 @@ final class AppState: ObservableObject {
             response: BridgeResponse(
                 replyText: "おはようございます。システムは正常に稼働しています。"
                     + "端末内ジャービス声のテストです。",
-                audioBase64: nil, isMock: false))
+                audioBase64: nil, isMock: false, turnId: nil))
     }
 
     /// Dismiss an error banner / stop any ongoing playback.
