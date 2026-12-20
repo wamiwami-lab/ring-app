@@ -1,3 +1,0 @@
-# Rust build output (Haas FFI staticlib is built in CI, not committed)
-Rust/target/
-Rust/lib/*.a

@@ -1,0 +1,28 @@
+{
+ "steps": 4,
+ "files": {
+  "weight.bin": {
+   "bytes": 268404864,
+   "sha256": "d2a0cb51d73507b46f9ea68a56ae7214e0345dfc5c0a5e048dffde15e8861be5",
+   "parts": [
+    "pdd4-weight.bin.part00",
+    "pdd4-weight.bin.part01",
+    "pdd4-weight.bin.part02",
+    "pdd4-weight.bin.part03",
+    "pdd4-weight.bin.part04",
+    "pdd4-weight.bin.part05",
+    "pdd4-weight.bin.part06",
+    "pdd4-weight.bin.part07",
+    "pdd4-weight.bin.part08"
+   ]
+  },
+  "step-tables.f2": {
+   "bytes": 737280,
+   "sha256": "8b1a842688266d435b780e496ad7c4b92b69133906b18e5a7c98371b76a71d53"
+  },
+  "out-proj-patches.json": {
+   "bytes": 247268,
+   "sha256": "87c03e327ebc991562ad54303ee8464b94607348ee1a5fecf4a3e82511f7ae26"
+  }
+ }
+}
