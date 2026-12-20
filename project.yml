@@ -38,11 +38,16 @@ targets:
         excludes:
           # Bundled via the explicit resources entry below.
           - Resources/JarvisReferenceB64.txt
+          - Resources/YachiyoReferenceB64.txt
       # Base64 text of the bundled Jarvis reference WAV. Kept out of
       # Swift source: embedding it as concatenated string literals
       # exploded type checking in the trial (CI builds ran 17+ min).
       # JarvisReference.swift decodes this resource at runtime.
       - path: Sources/RingApp/Resources/JarvisReferenceB64.txt
+        buildPhase: resources
+      # Same treatment for the bundled Yachiyo reference WAV
+      # (YachiyoReference.swift decodes it at runtime).
+      - path: Sources/RingApp/Resources/YachiyoReferenceB64.txt
         buildPhase: resources
     dependencies:
       - package: IrodoriTTS
