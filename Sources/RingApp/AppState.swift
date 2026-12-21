@@ -446,6 +446,10 @@ final class AppState: ObservableObject {
     /// the unspoken remainder is read by the iOS voice.
     private func finishTurn(userText: String, response: BridgeResponse) {
         currentReplyText = response.replyText
+        // If the app is in the background (locked / switched away while
+        // waiting), also surface the reply as a notification so it can
+        // be read on the Lock Screen. No-ops in the foreground.
+        ReplyNotifier.notify(replyText: response.replyText, isMock: response.isMock)
         phase = .playing
         let token = UUID()
         playbackToken = token
