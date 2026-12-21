@@ -65,3 +65,21 @@ struct TalkShortcuts: AppShortcutsProvider {
         )
     }
 }
+
+/// Custom URL scheme fallback for the App Shortcut above:
+/// `ringapp://talk` does exactly what the intent does (toggle
+/// recording). It exists because App Shortcut registration depends
+/// on system indexing that has proven unreliable on the user's
+/// device for the SuiteApp build (2026-12-21/22: catalog cache
+/// keyed by CFBundleVersion, frozen at "1" across overwrites).
+/// A URL needs no indexing: the user adds the Shortcuts app's
+/// built-in "Open URL" action with this URL to any shortcut.
+enum TalkLink {
+    static let urlString = "ringapp://talk"
+
+    @MainActor
+    static func handle(_ url: URL) {
+        guard url.scheme == "ringapp", url.host == "talk" else { return }
+        TalkShortcutCenter.shared.requestToggleRecording()
+    }
+}
