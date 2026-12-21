@@ -52,4 +52,16 @@ struct TalkToClaudeIntent: AppIntent {
     }
 }
 
-// CI bisect: AppShortcutsProvider temporarily removed.
+struct TalkShortcuts: AppShortcutsProvider {
+    static var appShortcuts: [AppShortcut] {
+        AppShortcut(
+            intent: TalkToClaudeIntent(),
+            phrases: [
+                "\(.applicationName)でMuseに話す",
+                "\(.applicationName)のMuseに話す",
+            ],
+            shortTitle: "Museに話す",
+            systemImageName: "mic.fill"
+        )
+    }
+}
