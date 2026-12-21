@@ -4,11 +4,23 @@ import SwiftUI
 struct RingApp: App {
     @StateObject private var state = AppState()
 
+    init() {
+        // Defensive refresh of the App Shortcut catalog entry (the
+        // documented way to force an update; see the SuiteApp side
+        // investigation in unified-app NOTES, 2026-12-22).
+        TalkShortcuts.updateAppShortcutParameters()
+    }
+
     var body: some Scene {
         WindowGroup {
             RootView()
                 .environmentObject(state)
                 .preferredColorScheme(.dark)
+                // ringapp://talk — URL-scheme fallback for the App
+                // Shortcut (see TalkLink in TalkToClaudeIntent.swift).
+                .onOpenURL { url in
+                    TalkLink.handle(url)
+                }
         }
     }
 }
